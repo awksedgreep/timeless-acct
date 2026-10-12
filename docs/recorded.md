@@ -54,7 +54,8 @@ of a command, of a user, or of a unit.
 | `proc_cpu_seconds` | CPU used in its life so far |
 | `proc_cpu_wait_pct` | share of time runnable and waiting for a CPU |
 | `proc_io_wait_pct` | share of time waiting on block I/O; needs delay accounting |
-| `proc_rss_bytes`, `proc_vsize_bytes`, `proc_swap_bytes` | memory |
+| `proc_private_bytes` | the memory that is the process's own: anonymous and shared memory (`RssAnon` + `RssShmem`). What `top` and `watch` show and sort by |
+| `proc_rss_bytes`, `proc_vsize_bytes`, `proc_swap_bytes` | resident size, which also counts the pages of files the process has mapped (a process that maps a database shows the database here); address space; swap |
 | `proc_threads`, `proc_fds` | threads and open files |
 | `proc_io_read_bytes_per_sec`, `proc_io_write_bytes_per_sec` | bytes that reached storage; page-cache hits and pipes are not in it |
 | `proc_minor_faults_per_sec`, `proc_major_faults_per_sec` | page faults |

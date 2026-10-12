@@ -441,7 +441,7 @@ fn draw_processes(frame: &mut Frame, area: Rect, state: &mut State, snapshot: &S
                 right(process.pid.clone(), DIM),
                 Cell::from(process.user.clone()),
                 right(percent(process.cpu), heat(process.cpu, 50.0, 150.0)),
-                right(bytes(process.rss), Style::new()),
+                right(bytes(process.memory()), Style::new()),
                 right(count(process.threads), Style::new()),
                 right(figure(process.cpu_seconds, human_duration), Style::new()),
             ])
@@ -451,7 +451,7 @@ fn draw_processes(frame: &mut Frame, area: Rect, state: &mut State, snapshot: &S
         frame,
         area,
         state,
-        ["COMMAND", "PID", "USER", "CPU%", "RSS", "THR", "TIME"],
+        ["COMMAND", "PID", "USER", "CPU%", "MEM", "THR", "TIME"],
         [
             Constraint::Min(18),
             Constraint::Length(8),
@@ -937,10 +937,12 @@ pub fn history_of(
         Tab::Units => {
             let rows = state.units(snapshot);
             let unit = rows.get(state.selected())?;
-            let metric = if memory {
-                "unit_memory_bytes"
-            } else {
+            let metric = if !memory {
                 "unit_cpu_pct"
+            } else if unit.memory_is_anon {
+                "unit_memory_anon_bytes"
+            } else {
+                "unit_memory_bytes"
             };
             Some((
                 metric,
@@ -952,10 +954,12 @@ pub fn history_of(
         Tab::Processes => {
             let rows = state.processes(snapshot);
             let process = rows.get(state.selected())?;
-            let metric = if memory {
-                "proc_rss_bytes"
-            } else {
+            let metric = if !memory {
                 "proc_cpu_pct"
+            } else if process.private.is_some() {
+                "proc_private_bytes"
+            } else {
+                "proc_rss_bytes"
             };
             Some((
                 metric,
@@ -1026,7 +1030,8 @@ mod tests {
         let first = lines.iter().position(|l| l.starts_with("UNIT")).unwrap() + 1;
         assert!(lines[first].starts_with("postgresql.service"), "{text}");
         assert!(lines[first].contains("40.0"), "{text}");
-        assert!(lines[first].contains("1.9 GiB"), "{text}");
+        // Its own memory, a quarter of what its control group is charged.
+        assert!(lines[first].contains("477 MiB"), "{text}");
         assert!(lines[first + 1].starts_with("mark/caddy.service"), "{text}");
         assert!(
             text.contains("postgresql.service cpu, the 10m00s before"),
@@ -1386,7 +1391,7 @@ mod tests {
         let (metric, key, want, _) = history_of(&state, &snapshot).unwrap();
         assert_eq!(
             (metric, key, want.as_str()),
-            ("proc_rss_bytes", "proc", "postgres[100]")
+            ("proc_private_bytes", "proc", "postgres[100]")
         );
 
         state.tab = Tab::Jobs;

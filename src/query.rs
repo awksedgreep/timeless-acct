@@ -149,6 +149,9 @@ pub fn top(args: &TopArgs) -> Result<()> {
     }
     let of = |metric: &str| latest(&connection, metric, "proc", host, start, stop);
     let rss = of("proc_rss_bytes")?;
+    // A process's own memory, where it was recorded: its resident size
+    // also counts the files it has mapped.
+    let private = of("proc_private_bytes")?;
     let threads = of("proc_threads")?;
     let read = of("proc_io_read_bytes_per_sec")?;
     let write = of("proc_io_write_bytes_per_sec")?;
@@ -166,7 +169,9 @@ pub fn top(args: &TopArgs) -> Result<()> {
         .into_iter()
         .map(|(id, (labels, cpu))| Row {
             cpu,
-            rss: value(&rss, &id).unwrap_or(0.0),
+            rss: value(&private, &id)
+                .or_else(|| value(&rss, &id))
+                .unwrap_or(0.0),
             io: value(&read, &id).unwrap_or(0.0) + value(&write, &id).unwrap_or(0.0),
             labels,
             id,
@@ -201,7 +206,7 @@ pub fn top(args: &TopArgs) -> Result<()> {
     println!();
     println!(
         "{:>8} {:<10} {:>6} {:>9} {:>4} {:>10} {:>10} {:>9}  COMMAND",
-        "PID", "USER", "CPU%", "RSS", "THR", "READ/s", "WRITE/s", "TIME"
+        "PID", "USER", "CPU%", "MEM", "THR", "READ/s", "WRITE/s", "TIME"
     );
     for row in rows.iter().take(args.count) {
         let label = |key: &str| row.labels[key].as_str().unwrap_or("-");

@@ -54,7 +54,7 @@ $ timeless-acct top --at "2026-09-29 14:45:45"
 2026-09-29 14:45:45  (182 processes)
 load 2.29 2.16 1.66   cpu 6.1%   mem 13.1 GiB of 93.8 GiB
 
-     PID USER         CPU%       RSS  THR     READ/s    WRITE/s      TIME  COMMAND
+     PID USER         CPU%       MEM  THR     READ/s    WRITE/s      TIME  COMMAND
    66858 mark         99.4   3.9 MiB    1        0 B        0 B     22.4s  sh
    11564 mark         15.4   704 MiB   37        0 B        0 B     1m55s  chromium
    10102 mark          3.4   248 MiB   36        0 B        0 B     4m39s  chromium
@@ -179,7 +179,9 @@ account a multi-threaded process as one process.
 - **Fans and batteries** are collected where the kernel has them, and were
   tested against a host that has neither.
 - **Proportional memory** (PSS). `proc_rss_bytes` counts shared pages once
-  per process that maps them.
+  per process that maps them. What is shown as a process's memory is
+  `proc_private_bytes`, its anonymous and shared memory without the files
+  it has mapped.
 
 [DESIGN.md](DESIGN.md#what-is-not-here-yet) has the reasoning and the order.
 

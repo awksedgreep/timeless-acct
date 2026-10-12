@@ -73,7 +73,11 @@ pub struct System {
 pub struct Unit {
     pub name: String,
     pub cpu: Option<f64>,
+    /// What its processes hold; in history from before that was recorded,
+    /// its control group's total, file cache included.
     pub memory: Option<f64>,
+    /// Which of the two `memory` is.
+    pub memory_is_anon: bool,
     pub processes: Option<f64>,
     pub tasks: Option<f64>,
     pub read: Option<f64>,
@@ -90,11 +94,23 @@ pub struct Process {
     /// Empty if it is in none.
     pub unit: String,
     pub cpu: Option<f64>,
+    /// Resident size: its own memory and the pages of files it has mapped.
     pub rss: Option<f64>,
+    /// Its own memory, without mapped files. Absent in history from before
+    /// it was recorded.
+    pub private: Option<f64>,
     pub threads: Option<f64>,
     pub read: Option<f64>,
     pub write: Option<f64>,
     pub cpu_seconds: Option<f64>,
+}
+
+impl Process {
+    /// The memory to show and sort by: the process's own where that was
+    /// recorded, its resident size otherwise.
+    pub fn memory(&self) -> Option<f64> {
+        self.private.or(self.rss)
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -190,7 +206,11 @@ impl Snapshot {
         };
 
         let cpu = by(source, "unit_cpu_pct", "unit");
-        let memory = by(source, "unit_memory_bytes", "unit");
+        // What a unit's processes hold, where that is recorded: the
+        // control group's total also counts the file cache its reads and
+        // writes filled, which is the kernel's to take back.
+        let total = by(source, "unit_memory_bytes", "unit");
+        let anon = by(source, "unit_memory_anon_bytes", "unit");
         let processes = by(source, "unit_processes", "unit");
         let tasks = by(source, "unit_tasks", "unit");
         let read = by(source, "unit_io_read_bytes_per_sec", "unit");
@@ -205,7 +225,8 @@ impl Snapshot {
             .map(|name| Unit {
                 name: name.clone(),
                 cpu: cpu.get(name).copied(),
-                memory: memory.get(name).copied(),
+                memory: anon.get(name).or_else(|| total.get(name)).copied(),
+                memory_is_anon: anon.contains_key(name),
                 processes: processes.get(name).copied(),
                 tasks: tasks.get(name).copied(),
                 read: read.get(name).copied(),
@@ -215,6 +236,7 @@ impl Snapshot {
         units.sort_by(|a, b| a.name.cmp(&b.name));
 
         let rss = by(source, "proc_rss_bytes", "proc");
+        let private = by(source, "proc_private_bytes", "proc");
         let threads = by(source, "proc_threads", "proc");
         let read = by(source, "proc_io_read_bytes_per_sec", "proc");
         let write = by(source, "proc_io_write_bytes_per_sec", "proc");
@@ -232,6 +254,7 @@ impl Snapshot {
                     unit: label("unit"),
                     cpu: Some(cpu),
                     rss: rss.get(&name).copied(),
+                    private: private.get(&name).copied(),
                     threads: threads.get(&name).copied(),
                     read: read.get(&name).copied(),
                     write: write.get(&name).copied(),
@@ -304,6 +327,10 @@ pub(crate) mod tests {
             let label = labels(vec![("unit", unit.into())]);
             batch.push("unit_cpu_pct", &label, cpu);
             batch.push("unit_memory_bytes", &label, memory);
+            // One unit from before its own memory was recorded apart.
+            if unit == "postgresql.service" {
+                batch.push("unit_memory_anon_bytes", &label, memory / 4.0);
+            }
             batch.push("unit_tasks", &label, tasks);
         }
         // A unit seen for the first time: it has levels, and no rates yet.
@@ -332,6 +359,10 @@ pub(crate) mod tests {
             ]);
             batch.push("proc_cpu_pct", &label, cpu);
             batch.push("proc_rss_bytes", &label, rss);
+            // And one process likewise.
+            if comm == "postgres" {
+                batch.push("proc_private_bytes", &label, rss / 5.0);
+            }
             batch.push("proc_threads", &label, 4.0);
         }
         batch
@@ -363,7 +394,12 @@ pub(crate) mod tests {
         );
         let postgres = &snapshot.units[2];
         assert_eq!(postgres.cpu, Some(40.0));
-        assert_eq!(postgres.memory, Some(2.0e9));
+        // What its processes hold, not its file cache as well.
+        assert_eq!(postgres.memory, Some(5.0e8));
+        assert!(postgres.memory_is_anon);
+        // Where only the total was recorded, the total.
+        assert_eq!(snapshot.units[0].memory, Some(9.0e7));
+        assert!(!snapshot.units[0].memory_is_anon);
         assert_eq!(postgres.tasks, Some(12.0));
         assert_eq!(postgres.read, None);
         assert_eq!(snapshot.units[1].cpu, None);
@@ -375,6 +411,11 @@ pub(crate) mod tests {
         assert_eq!((caddy.pid.as_str(), caddy.user.as_str()), ("200", "mark"));
         assert_eq!(caddy.unit, "mark/caddy.service");
         assert_eq!(caddy.rss, Some(8.0e7));
+        // No figure of its own memory: its resident size stands in.
+        assert_eq!(caddy.memory(), Some(8.0e7));
+        let postgres = &snapshot.processes[1];
+        assert_eq!(postgres.rss, Some(1.5e9));
+        assert_eq!(postgres.memory(), Some(3.0e8));
         assert_eq!(caddy.threads, Some(4.0));
         assert!(!snapshot.is_empty());
     }

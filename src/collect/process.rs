@@ -516,6 +516,13 @@ impl ProcessCollector {
             );
             if !tracked.kernel_thread {
                 batch.push("proc_rss_bytes", l, rss_bytes as f64);
+                // The resident size counts the pages of every file the
+                // process has mapped, which for one that maps a database
+                // is most of it and is the kernel's to take back. This is
+                // what the process itself holds.
+                if let Some(kb) = status.as_ref().and_then(|s| s.private_kb) {
+                    batch.push("proc_private_bytes", l, kb as f64 * 1024.0);
+                }
                 batch.push("proc_vsize_bytes", l, stat.vsize_bytes as f64);
                 if let Some(kb) = status.as_ref().and_then(|s| s.swap_kb) {
                     batch.push("proc_swap_bytes", l, kb as f64 * 1024.0);
@@ -840,9 +847,12 @@ mod tests {
         fixture.proc_file(
             &format!("{dir}/status"),
             &format!(
-                "Uid:\t0\t0\t0\t0\nVmRSS:\t{} kB\nVmSwap:\t0 kB\n\
+                "Uid:\t0\t0\t0\t0\nVmRSS:\t{} kB\nRssAnon:\t{} kB\nRssFile:\t{} kB\n\
+                 RssShmem:\t0 kB\nVmSwap:\t0 kB\n\
                  voluntary_ctxt_switches:\t{}\nnonvoluntary_ctxt_switches:\t0\n",
                 p.rss_kb,
+                p.rss_kb / 4,
+                p.rss_kb - p.rss_kb / 4,
                 p.utime * 2
             ),
         );
@@ -937,6 +947,11 @@ mod tests {
         assert_eq!(
             value(&second, "proc_rss_bytes", "pid", "100"),
             Some(2_097_152.0)
+        );
+        // Its own memory: a quarter of that, the rest being mapped files.
+        assert_eq!(
+            value(&second, "proc_private_bytes", "pid", "100"),
+            Some(524_288.0)
         );
         assert_eq!(value(&second, "proc_threads", "pid", "100"), Some(3.0));
         assert_eq!(

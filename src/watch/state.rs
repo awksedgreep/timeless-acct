@@ -426,7 +426,7 @@ impl State {
         let sort = self.sort;
         order(&mut rows, sort, |process| match sort {
             Sort::Cpu => process.cpu,
-            Sort::Memory => process.rss,
+            Sort::Memory => process.memory(),
             Sort::Io => total(process.read, process.write),
             Sort::Name => None,
         });

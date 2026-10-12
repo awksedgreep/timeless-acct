@@ -76,6 +76,10 @@ pub struct PidStatus {
     pub uid: u32,
     /// Absent for kernel threads, which have no address space.
     pub rss_kb: Option<u64>,
+    /// The part of the resident size that is the process's own: anonymous
+    /// and shared memory, without the pages of files it has mapped. Absent
+    /// on a kernel that does not break the resident size down.
+    pub private_kb: Option<u64>,
     pub swap_kb: Option<u64>,
     pub voluntary_switches: u64,
     pub involuntary_switches: u64,
@@ -96,6 +100,11 @@ pub fn parse_pid_status(text: &str) -> PidStatus {
                 }
             }
             "VmRSS" => status.rss_kb = fields.next().and_then(|f| f.parse().ok()),
+            "RssAnon" | "RssShmem" => {
+                if let Some(kb) = fields.next().and_then(|f| f.parse::<u64>().ok()) {
+                    status.private_kb = Some(status.private_kb.unwrap_or(0) + kb);
+                }
+            }
             "VmSwap" => status.swap_kb = fields.next().and_then(|f| f.parse().ok()),
             "voluntary_ctxt_switches" => {
                 status.voluntary_switches = fields.next().and_then(|f| f.parse().ok()).unwrap_or(0)
@@ -329,11 +338,17 @@ mod tests {
     #[test]
     fn status_reads_the_effective_uid_and_memory() {
         let status = parse_pid_status(
-            "Name:\tbash\nUid:\t1000\t0\t1000\t1000\nVmRSS:\t    5120 kB\nVmSwap:\t     64 kB\n\
+            "Name:\tbash\nUid:\t1000\t0\t1000\t1000\nVmRSS:\t    5120 kB\nRssAnon:\t    1024 kB\n\
+             RssFile:\t    4000 kB\nRssShmem:\t      96 kB\nVmSwap:\t     64 kB\n\
              voluntary_ctxt_switches:\t150\nnonvoluntary_ctxt_switches:\t9\n",
         );
         assert_eq!(status.uid, 0);
         assert_eq!(status.rss_kb, Some(5120));
+        assert_eq!(
+            status.private_kb,
+            Some(1120),
+            "anonymous and shared, not mapped files"
+        );
         assert_eq!(status.swap_kb, Some(64));
         assert_eq!(status.voluntary_switches, 150);
         assert_eq!(status.involuntary_switches, 9);
@@ -343,6 +358,7 @@ mod tests {
     fn status_of_a_kernel_thread_has_no_memory() {
         let status = parse_pid_status("Name:\tkthreadd\nUid:\t0\t0\t0\t0\n");
         assert_eq!(status.rss_kb, None);
+        assert_eq!(status.private_kb, None);
         assert_eq!(status.swap_kb, None);
     }
 
