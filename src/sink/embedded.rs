@@ -200,6 +200,12 @@ pub struct EmbeddedSink {
     metrics: Connection,
     logs: Connection,
     traces: Connection,
+    /// Whether a transaction is open on `metrics`, holding the samples
+    /// written since the last flush. The engine stores a transaction's
+    /// samples when it commits, a chunk a series: committing at each
+    /// flush, not at each tick, keeps that to one chunk a series a flush
+    /// where a commit a tick made one a tick.
+    gathering: bool,
     dir: PathBuf,
     limit: Option<u64>,
     _leases: [File; 3],
@@ -305,10 +311,15 @@ impl EmbeddedSink {
             table_argument("retention", &options.trace_retention)?
         ))?;
 
+        // The collector compacts on its own schedule (`maintain`); the
+        // table need not take a step of its own at every commit.
+        Self::command(&metrics, METRICS_TABLE, "flush_interval:off")?;
+
         Ok(Self {
             metrics,
             logs,
             traces,
+            gathering: false,
             dir: options.dir.clone(),
             limit: options.limit,
             _leases: leases,
@@ -469,6 +480,7 @@ impl EmbeddedSink {
         let Some(limit) = self.limit else {
             return Ok((Vec::new(), true));
         };
+        self.settle()?;
         let mut pruned = Vec::new();
         for kind in self.by_value()? {
             // A tenth of what is held at a time, so that it fits in a few
@@ -520,6 +532,21 @@ impl EmbeddedSink {
         Ok((pruned, self.bytes()? <= limit))
     }
 
+    /// Commit the samples gathered since the last flush. A commit that
+    /// fails is rolled back, so that the next tick starts a transaction
+    /// of its own and not inside one that cannot end.
+    fn settle(&mut self) -> Result<()> {
+        if !self.gathering {
+            return Ok(());
+        }
+        self.gathering = false;
+        if let Err(error) = self.metrics.execute_batch("COMMIT") {
+            let _ = self.metrics.execute_batch("ROLLBACK");
+            return Err(error).context("store samples");
+        }
+        Ok(())
+    }
+
     fn command(connection: &Connection, table: &str, command: &str) -> Result<()> {
         connection
             .execute(
@@ -539,6 +566,12 @@ impl Sink for EmbeddedSink {
             spans,
         } = *tick;
         if !metrics.samples.is_empty() {
+            if !self.gathering {
+                self.metrics
+                    .execute_batch("BEGIN IMMEDIATE")
+                    .context("begin gathering samples")?;
+                self.gathering = true;
+            }
             // Bound as a BLOB: the engine reads TEXT in this column as a
             // command and a BLOB as a body to ingest.
             let body = prometheus_text(host, metrics);
@@ -602,6 +635,7 @@ impl Sink for EmbeddedSink {
     }
 
     fn flush(&mut self) -> Result<()> {
+        self.settle()?;
         Self::command(&self.metrics, METRICS_TABLE, "flush")?;
         Self::command(&self.logs, LOGS_TABLE, "flush")?;
         Self::command(&self.traces, TRACES_TABLE, "flush")?;
@@ -617,6 +651,9 @@ impl Sink for EmbeddedSink {
     }
 
     fn maintain(&mut self) -> Result<()> {
+        // Vacuuming and cutting back the log are not done in a
+        // transaction, and compaction is better not held open by one.
+        self.settle()?;
         Self::command(&self.metrics, METRICS_TABLE, "compact")?;
         Self::command(
             &self.logs,
@@ -1067,6 +1104,63 @@ mod tests {
             assert!(last - first <= 2 * 3600, "{kind:?}");
         }
         assert!(sink.footprint().unwrap().limit == Some(1));
+    }
+
+    /// The ticks of one flush interval are one transaction, and so one
+    /// chunk a series: a tick each was a chunk a series a tick.
+    #[test]
+    fn the_ticks_between_two_flushes_are_one_chunk_a_series() {
+        let fixture = Fixture::new("embedded_gathering");
+        let options = options(&fixture);
+        let mut sink = EmbeddedSink::open(&options).unwrap();
+        let chunks = |connection: &Connection| -> i64 {
+            connection
+                .query_row(
+                    "SELECT count(*) FROM metric_samples_chunks WHERE resolution = 0",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap()
+        };
+        for interval in 0..3 {
+            for tick in 0..6 {
+                let mut metrics = MetricBatch::new(1_753_000_000 + 60 * interval + 10 * tick);
+                for series in 0..40 {
+                    metrics.push(
+                        "proc_cpu_pct",
+                        &labels(vec![("proc", format!("worker[{series}]"))]),
+                        f64::from(series) + 0.5,
+                    );
+                }
+                sink.write(
+                    "host-a",
+                    &Tick {
+                        metrics: &metrics,
+                        events: &[],
+                        spans: &[],
+                    },
+                )
+                .unwrap();
+            }
+            // Another process reads what has been flushed, and no more.
+            let reader = Connection::open_with_flags(
+                options.dir.join(METRICS_DB),
+                rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+            )
+            .unwrap();
+            timeless_ext::register_telemetry(&reader).unwrap();
+            let seen: i64 = reader
+                .query_row("SELECT count(*) FROM metric_samples", [], |row| row.get(0))
+                .unwrap();
+            assert_eq!(seen, interval * 6 * 40);
+            sink.flush().unwrap();
+            assert_eq!(chunks(&sink.metrics), (interval + 1) * 40);
+            let seen: i64 = reader
+                .query_row("SELECT count(*) FROM metric_samples", [], |row| row.get(0))
+                .unwrap();
+            assert_eq!(seen, (interval + 1) * 6 * 40);
+        }
+        sink.close().unwrap();
     }
 
     #[test]
