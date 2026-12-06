@@ -736,7 +736,11 @@ mod tests {
                     name: (*name).into(),
                     unit: unit.into(),
                     ok: Some(*ok),
-                    ending: if *ok { String::new() } else { "exited 1".into() },
+                    ending: if *ok {
+                        String::new()
+                    } else {
+                        "exited 1".into()
+                    },
                     start_ns: (T0 + at) * 1_000_000_000 + n as i64,
                     duration_ns: 1_000_000,
                     attributes: serde_json::Map::new(),
@@ -753,11 +757,21 @@ mod tests {
         // Three jobs of several processes, then two hundred of one: a
         // healthcheck's, every second, as a database in a container makes.
         let mut spans = Vec::new();
-        spans.extend(job(1, 10, "build.service", &[("make", true), ("cc", true), ("cc", true)]));
+        spans.extend(job(
+            1,
+            10,
+            "build.service",
+            &[("make", true), ("cc", true), ("cc", true)],
+        ));
         spans.extend(job(2, 20, "ci.service", &[("sh", true), ("git", false)]));
         spans.extend(job(3, 30, "build.service", &[("make", true), ("ld", true)]));
         for n in 0..200 {
-            spans.extend(job(100 + n, 100 + i64::from(n), "db.service", &[("postgres", true)]));
+            spans.extend(job(
+                100 + n,
+                100 + i64::from(n),
+                "db.service",
+                &[("postgres", true)],
+            ));
         }
         sink.write(
             "h",
@@ -793,20 +807,51 @@ mod tests {
         };
         assert_eq!(latest(args()), [3, 2, 1]);
         assert_eq!(latest(TreesArgs { count: 2, ..args() }), [3, 2]);
-        assert_eq!(latest(TreesArgs { min_processes: 3, ..args() }), [1]);
         assert_eq!(
-            latest(TreesArgs { min_processes: 1, count: 3, ..args() }),
+            latest(TreesArgs {
+                min_processes: 3,
+                ..args()
+            }),
+            [1]
+        );
+        assert_eq!(
+            latest(TreesArgs {
+                min_processes: 1,
+                count: 3,
+                ..args()
+            }),
             [299, 298, 297]
         );
         // What is asked for is had by one process of the job, and the job
         // is counted whole: `git` is one of two.
-        assert_eq!(latest(TreesArgs { comm: Some("git".into()), ..args() }), [2]);
-        assert_eq!(latest(TreesArgs { failed: true, ..args() }), [2]);
         assert_eq!(
-            latest(TreesArgs { unit: Some("build.service".into()), ..args() }),
+            latest(TreesArgs {
+                comm: Some("git".into()),
+                ..args()
+            }),
+            [2]
+        );
+        assert_eq!(
+            latest(TreesArgs {
+                failed: true,
+                ..args()
+            }),
+            [2]
+        );
+        assert_eq!(
+            latest(TreesArgs {
+                unit: Some("build.service".into()),
+                ..args()
+            }),
             [3, 1]
         );
-        assert_eq!(latest(TreesArgs { comm: Some("cc".into()), ..args() }), [1]);
+        assert_eq!(
+            latest(TreesArgs {
+                comm: Some("cc".into()),
+                ..args()
+            }),
+            [1]
+        );
     }
 
     fn node(id: u8, parent: Option<u8>, command: &str, failed: bool) -> Node {
