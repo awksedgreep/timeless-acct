@@ -311,6 +311,22 @@ impl EmbeddedSink {
             table_argument("retention", &options.trace_retention)?
         ))?;
 
+        // A table an older engine made may need its shadow tables brought
+        // to this engine's layout before it opens, and a reader cannot do
+        // it: the collector, the writer, does it at its start. On a table
+        // already current it changes nothing.
+        for (connection, table) in [
+            (&metrics, METRICS_TABLE),
+            (&logs, LOGS_TABLE),
+            (&traces, TRACES_TABLE),
+        ] {
+            connection
+                .query_row("SELECT timeless_upgrade(?1)", [table], |row| {
+                    row.get::<_, String>(0)
+                })
+                .with_context(|| format!("upgrade {table} to this engine's layout"))?;
+        }
+
         // The collector compacts on its own schedule (`maintain`); the
         // table need not take a step of its own at every commit.
         Self::command(&metrics, METRICS_TABLE, "flush_interval:off")?;
@@ -1078,8 +1094,21 @@ mod tests {
         // whose merged chunks reach into the last hours and stay whole;
         // the series, which are kept until the engine lets them go; and
         // pages the deletes left part full, which vacuum does not take.
+        // Measured above what an empty store takes, a page or so for each
+        // of the engine's tables: at this size that is half of the
+        // whole, and a compact encoding makes it more.
         let left = sink.bytes().unwrap();
-        assert!(left < full * 2 / 3, "{left} of {full}");
+        let empty = EmbeddedSink::open(&EmbeddedOptions {
+            dir: fixture.path("empty"),
+            ..EmbeddedOptions::default()
+        })
+        .unwrap()
+        .bytes()
+        .unwrap();
+        assert!(
+            left - empty < (full - empty) * 2 / 3,
+            "{left} of {full}, an empty store {empty}"
+        );
         let (first, last) = sink.range(Kind::Rollups(300)).unwrap().unwrap();
         assert!(
             last - first < 9 * 3600,
