@@ -147,19 +147,42 @@ impl Lineage {
 
     fn register_within(
         &mut self,
-        seen: Seen,
+        mut seen: Seen,
         now: f64,
         find: &mut dyn FnMut(u32) -> Option<Seen>,
         depth: u8,
     ) -> Identity {
+        let mut ended = None;
         if let Some(known) = self.get(seen.pid, seen.start_epoch) {
-            return *known;
+            // A process that has left the group it was first seen in, as
+            // `setsid` does before it execs what it was given, is the root
+            // of its new group's job, and what it starts from then on is
+            // in that job. Seen again, by a later exec, it is placed again:
+            // the same process, with the same span, in another trace.
+            match (seen.pgid, known.pgid) {
+                (Some(now_in), Some(was_in)) if now_in != was_in => {
+                    seen.start_epoch = known.start_epoch;
+                    ended = known.ended;
+                }
+                _ => return *known,
+            }
         }
-        let parent = seen
+        let mut parent = seen
             .parent
             .filter(|parent| *parent != 0 && *parent != seen.pid)
             .and_then(|parent| self.resolve(parent, seen.start_epoch, now, find, depth));
         let pgid = seen.pgid.or(parent.and_then(|parent| parent.pgid));
+        // A child in a group its parent leads, when its parent was placed
+        // in another: the parent left its group without an exec to say so,
+        // as a daemon does that detaches and then starts workers. It is
+        // placed again first, as it now is, so that it roots the job.
+        if let Some(moved) = parent.filter(|p| pgid == Some(p.pid) && p.pgid != Some(p.pid)) {
+            if let Some(again) = find(moved.pid).filter(|again| {
+                again.pgid == Some(moved.pid) && Self::same(again.start_epoch, moved.start_epoch)
+            }) {
+                parent = Some(self.register_within(again, now, find, depth.saturating_sub(1)));
+            }
+        }
         let trace_id = self.trace_of(&seen, pgid, parent.as_ref(), now, find);
 
         let mut span_id = hash(self.seed, b's', seen.pid, seen.start_epoch).to_be_bytes();
@@ -175,7 +198,7 @@ impl Lineage {
             parent_span_id: parent
                 .filter(|parent| parent.trace_id == trace_id)
                 .map(|parent| parent.span_id),
-            ended: None,
+            ended,
             registered: now,
         };
         self.known.insert(seen.pid, identity);
@@ -349,6 +372,56 @@ mod tests {
     }
 
     #[test]
+    fn setsid_roots_the_job_it_starts() {
+        // `setsid job.sh`, run from a program in group 100: the child
+        // execs `setsid` still in 100, calls setsid(), and execs the
+        // script as the leader of group 200, which starts two commands.
+        let mut lineage = lineage();
+        let runner = seen(100, 4000.0, 100, 1);
+        let mut find = |pid: u32| (pid == 100).then_some(runner);
+        let runner = lineage.register(runner, 0.0, &mut find);
+        let first = lineage.register(seen(200, 5000.0, 100, 100), 0.0, &mut find);
+        assert_eq!(first.trace_id, runner.trace_id);
+
+        let script = lineage.register(seen(200, 5000.0, 200, 100), 0.0, &mut find);
+        let one = lineage.register(seen(201, 5000.1, 200, 200), 0.0, &mut find);
+        let two = lineage.register(seen(202, 5000.3, 200, 200), 0.0, &mut find);
+
+        assert_eq!(script.span_id, first.span_id, "the same process");
+        assert_ne!(script.trace_id, runner.trace_id);
+        assert_eq!(script.parent_span_id, None, "the root of its job");
+        for child in [one, two] {
+            assert_eq!(child.trace_id, script.trace_id);
+            assert_eq!(child.parent_span_id, Some(script.span_id));
+        }
+        // What it is now is what its end is accounted under.
+        assert_eq!(lineage.get(200, 5000.0).unwrap().trace_id, script.trace_id);
+    }
+
+    #[test]
+    fn a_daemon_that_detaches_without_an_exec_roots_its_workers() {
+        // Placed by its exec, in its starter's group; then it calls
+        // setsid() and forks workers, and only /proc says it moved.
+        let mut lineage = lineage();
+        let starter = seen(100, 4000.0, 100, 1);
+        let now = seen(200, 5000.0, 200, 100);
+        let mut find = |pid: u32| match pid {
+            100 => Some(starter),
+            200 => Some(now),
+            _ => None,
+        };
+        lineage.register(starter, 0.0, &mut find);
+        let before = lineage.register(seen(200, 5000.0, 100, 100), 0.0, &mut find);
+        let worker = lineage.register(seen(201, 5010.0, 200, 200), 0.0, &mut find);
+
+        let daemon = *lineage.get(200, 5000.0).unwrap();
+        assert_eq!(daemon.span_id, before.span_id);
+        assert_ne!(daemon.trace_id, before.trace_id);
+        assert_eq!(worker.trace_id, daemon.trace_id);
+        assert_eq!(worker.parent_span_id, Some(daemon.span_id));
+    }
+
+    #[test]
     fn a_child_that_ends_first_already_carries_its_parents_ids() {
         // The order spans are made in: the child's, then its parent's.
         let all = [seen(201, 5001.0, 200, 200), seen(200, 5000.0, 200, 100)];
@@ -471,9 +544,16 @@ mod tests {
     fn a_process_is_registered_once() {
         let mut lineage = lineage();
         let first = lineage.register(seen(200, 5000.0, 200, 100), 0.0, &mut |_| None);
-        // Seen again, from another source, a second off, in another group.
-        let again = lineage.register(seen(200, 5001.0, 777, 1), 0.0, &mut |_| None);
+        // Seen again, from another source, a second off.
+        let again = lineage.register(seen(200, 5001.0, 200, 1), 0.0, &mut |_| None);
         assert_eq!(first, again);
+        // And in another group, which it has moved to: the same process,
+        // the same span, placed in that group's job.
+        let moved = lineage.register(seen(200, 5001.0, 777, 1), 0.0, &mut |_| None);
+        assert_eq!(moved.span_id, first.span_id);
+        assert_eq!(moved.start_epoch, first.start_epoch);
+        assert_eq!(moved.pgid, Some(777));
+        assert_eq!(lineage.len(), 1);
     }
 
     #[test]
