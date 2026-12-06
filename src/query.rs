@@ -9,7 +9,7 @@ use std::path::Path;
 
 use anyhow::{bail, Context, Result};
 use rusqlite::types::Value as Sql;
-use rusqlite::{params_from_iter, Connection, OpenFlags};
+use rusqlite::{params, params_from_iter, Connection, OpenFlags};
 use serde_json::Value;
 
 use crate::accounting::{human_bytes, human_duration};
@@ -544,22 +544,21 @@ pub(crate) fn tree(all: &[Node], max: usize, width: usize) -> Vec<String> {
     out
 }
 
-pub fn trees(args: &TreesArgs) -> Result<()> {
-    let now = epoch_now();
-    let since = clock::parse(&args.since, now)?;
-    let until = clock::parse(&args.until, now)?;
-    if until < since {
-        bail!("--until is before --since");
-    }
-    let connection = open(&place::to_read(args.data_dir.clone())?, TRACES_DB)?;
-
-    // The jobs with a process that started in the window and is what was
-    // asked for. Each of these is pushed down into the store. Grouped and
-    // ordered there so only the latest candidates are read back as trees:
-    // loading every trace's spans (N+1) sorted in RAM on a busy store.
-    // Over-fetch to allow for the min_processes cut below.
-    let mut sql =
-        format!("SELECT trace_id, MAX(start_ts) AS started FROM {TRACES_TABLE} WHERE start_ts BETWEEN ?1 AND ?2");
+/// The latest jobs, at most `args.count`, with at least
+/// `args.min_processes` processes started in the window and something in
+/// them that was asked for, latest first.
+///
+/// One query, grouped and cut in the store: the cut comes before the
+/// limit, so a busy host's many one-process jobs do not crowd out its
+/// few larger ones. What is asked for is had by a process of the job,
+/// not by all of them: it is a condition on the group, and the count is
+/// of all its processes in the window, as `watch` counts them.
+pub(crate) fn latest_jobs(
+    connection: &Connection,
+    args: &TreesArgs,
+    since: f64,
+    until: f64,
+) -> Result<Vec<Vec<u8>>> {
     let mut values: Vec<Sql> = vec![
         Sql::Integer((since * 1e9) as i64),
         Sql::Integer((until * 1e9) as i64),
@@ -570,38 +569,68 @@ pub fn trees(args: &TreesArgs) -> Result<()> {
         None => crate::check::hostname(&crate::procfs::ProcRoot::default()),
     };
     let service = args.unit.as_ref().map(|unit| format!("{host}/{unit}"));
+    let mut having = Vec::new();
     for (column, wanted) in [("name", &args.comm), ("service", &service)] {
         if let Some(wanted) = wanted {
             values.push(Sql::Text(wanted.clone()));
-            sql.push_str(&format!(" AND {column} = ?{}", values.len()));
+            having.push(format!("MAX({column} = ?{})", values.len()));
         }
     }
     if args.failed {
-        sql.push_str(" AND status = 'error'");
+        having.push("MAX(status = 'error')".into());
     }
-    sql.push_str(" GROUP BY trace_id ORDER BY started DESC");
-    let fetch = args.count.saturating_add(50).max(50) as i64;
-    values.push(Sql::Integer(fetch));
-    sql.push_str(&format!(" LIMIT ?{}", values.len()));
-    let traces: Vec<Vec<u8>> = connection
+    values.push(Sql::Integer(args.min_processes as i64));
+    having.push(format!("COUNT(*) >= ?{}", values.len()));
+    values.push(Sql::Integer(args.count as i64));
+    let sql = format!(
+        "SELECT trace_id, MAX(start_ts) AS started FROM {TRACES_TABLE}
+          WHERE start_ts BETWEEN ?1 AND ?2
+          GROUP BY trace_id HAVING {}
+          ORDER BY started DESC LIMIT ?{}",
+        having.join(" AND "),
+        values.len()
+    );
+    let traces = connection
         .prepare(&sql)?
         .query_map(params_from_iter(values), |row| row.get(0))?
         .collect::<rusqlite::Result<_>>()?;
+    Ok(traces)
+}
 
-    let mut jobs: Vec<(Vec<u8>, Vec<Node>)> = Vec::new();
-    for trace in traces {
-        if jobs.len() >= args.count {
-            break;
-        }
-        let all = nodes(&connection, &trace)?;
-        if all.len() >= args.min_processes {
-            jobs.push((trace, all));
-        }
+pub fn trees(args: &TreesArgs) -> Result<()> {
+    let now = epoch_now();
+    let since = clock::parse(&args.since, now)?;
+    let until = clock::parse(&args.until, now)?;
+    if until < since {
+        bail!("--until is before --since");
     }
+    let connection = open(&place::to_read(args.data_dir.clone())?, TRACES_DB)?;
+
+    let jobs: Vec<(Vec<u8>, Vec<Node>)> = latest_jobs(&connection, args, since, until)?
+        .into_iter()
+        .map(|trace| Ok((trace.clone(), nodes(&connection, &trace)?)))
+        .collect::<Result<_>>()?;
 
     if jobs.is_empty() {
         println!("(none)");
-        println!("Spans become visible when the collector flushes, once a minute by default.");
+        // Why there are none: nothing stored in the window yet, or only
+        // jobs that the filters leave out.
+        let stored: i64 = connection.query_row(
+            &format!("SELECT count(*) FROM {TRACES_TABLE} WHERE start_ts BETWEEN ?1 AND ?2"),
+            params![(since * 1e9) as i64, (until * 1e9) as i64],
+            |row| row.get(0),
+        )?;
+        if stored == 0 {
+            println!("Spans become visible when the collector flushes, once a minute by default.");
+        } else if args.min_processes > 1 {
+            println!(
+                "{stored} processes in the window, in no job asked for of {} or more: \
+                 --min-processes 1 shows jobs of one process.",
+                args.min_processes
+            );
+        } else {
+            println!("{stored} processes in the window, in no job asked for.");
+        }
         return Ok(());
     }
     for (trace, all) in jobs.iter().take(args.count) {
@@ -684,6 +713,100 @@ mod tests {
         });
         mode(&dir, 0o700);
         assert_eq!(opened.unwrap(), 2);
+    }
+
+    #[test]
+    fn many_jobs_of_one_process_do_not_crowd_out_the_larger_ones() {
+        use crate::model::{MetricBatch, Span};
+        use crate::sink::embedded::{EmbeddedOptions, EmbeddedSink};
+        use crate::sink::{Sink, Tick};
+
+        const T0: i64 = 1_753_000_000;
+        // A job is a trace; `members` its processes, as (command, ok).
+        let job = |trace: u16, at: i64, unit: &str, members: &[(&str, bool)]| -> Vec<Span> {
+            let mut id = [0u8; 16];
+            id[14..].copy_from_slice(&trace.to_be_bytes());
+            members
+                .iter()
+                .enumerate()
+                .map(|(n, (name, ok))| Span {
+                    trace_id: id,
+                    span_id: [n as u8 + 1; 8],
+                    parent_span_id: (n > 0).then_some([1; 8]),
+                    name: (*name).into(),
+                    unit: unit.into(),
+                    ok: Some(*ok),
+                    ending: if *ok { String::new() } else { "exited 1".into() },
+                    start_ns: (T0 + at) * 1_000_000_000 + n as i64,
+                    duration_ns: 1_000_000,
+                    attributes: serde_json::Map::new(),
+                })
+                .collect()
+        };
+        let fixture = crate::testutil::Fixture::new("query_latest_jobs");
+        let dir = fixture.path("data");
+        let mut sink = EmbeddedSink::open(&EmbeddedOptions {
+            dir: dir.clone(),
+            ..EmbeddedOptions::default()
+        })
+        .unwrap();
+        // Three jobs of several processes, then two hundred of one: a
+        // healthcheck's, every second, as a database in a container makes.
+        let mut spans = Vec::new();
+        spans.extend(job(1, 10, "build.service", &[("make", true), ("cc", true), ("cc", true)]));
+        spans.extend(job(2, 20, "ci.service", &[("sh", true), ("git", false)]));
+        spans.extend(job(3, 30, "build.service", &[("make", true), ("ld", true)]));
+        for n in 0..200 {
+            spans.extend(job(100 + n, 100 + i64::from(n), "db.service", &[("postgres", true)]));
+        }
+        sink.write(
+            "h",
+            &Tick {
+                metrics: &MetricBatch::new(T0),
+                events: &[],
+                spans: &spans,
+            },
+        )
+        .unwrap();
+        sink.flush().unwrap();
+
+        let connection = open(&dir, TRACES_DB).unwrap();
+        let latest = |args: TreesArgs| -> Vec<u16> {
+            latest_jobs(&connection, &args, T0 as f64, (T0 + 3600) as f64)
+                .unwrap()
+                .iter()
+                .map(|trace| u16::from_be_bytes([trace[14], trace[15]]))
+                .collect()
+        };
+        let args = || TreesArgs {
+            data_dir: None,
+            since: String::new(),
+            until: String::new(),
+            comm: None,
+            unit: None,
+            host: Some("h".into()),
+            failed: false,
+            min_processes: 2,
+            count: 5,
+            max_processes: 60,
+            width: 72,
+        };
+        assert_eq!(latest(args()), [3, 2, 1]);
+        assert_eq!(latest(TreesArgs { count: 2, ..args() }), [3, 2]);
+        assert_eq!(latest(TreesArgs { min_processes: 3, ..args() }), [1]);
+        assert_eq!(
+            latest(TreesArgs { min_processes: 1, count: 3, ..args() }),
+            [299, 298, 297]
+        );
+        // What is asked for is had by one process of the job, and the job
+        // is counted whole: `git` is one of two.
+        assert_eq!(latest(TreesArgs { comm: Some("git".into()), ..args() }), [2]);
+        assert_eq!(latest(TreesArgs { failed: true, ..args() }), [2]);
+        assert_eq!(
+            latest(TreesArgs { unit: Some("build.service".into()), ..args() }),
+            [3, 1]
+        );
+        assert_eq!(latest(TreesArgs { comm: Some("cc".into()), ..args() }), [1]);
     }
 
     fn node(id: u8, parent: Option<u8>, command: &str, failed: bool) -> Node {

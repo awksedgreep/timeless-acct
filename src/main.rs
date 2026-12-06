@@ -54,6 +54,15 @@ use taskstats::{epoch_now, Listener};
 
 fn main() -> ExitCode {
     let cli = Cli::parse();
+    // A command that prints and is done ends when what reads it does, as
+    // `ls | head` does, and does not panic on the closed pipe. Rust
+    // ignores SIGPIPE; the collector and the terminal keep it ignored.
+    if !matches!(cli.command, Command::Run(_)) && !is_watch(&cli.command) {
+        // SAFETY: before any thread is started; the default disposition.
+        unsafe {
+            libc::signal(libc::SIGPIPE, libc::SIG_DFL);
+        }
+    }
     let result = match cli.command {
         Command::Run(args) => run(*args),
         Command::Once(args) => once(args),
@@ -338,4 +347,13 @@ fn once(args: OnceArgs) -> Result<()> {
             spans: &[],
         },
     )
+}
+
+fn is_watch(command: &Command) -> bool {
+    #[cfg(feature = "watch")]
+    if matches!(command, Command::Watch(_)) {
+        return true;
+    }
+    let _ = command;
+    false
 }
