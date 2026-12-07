@@ -66,7 +66,14 @@ struct Live {
     /// When the containers there are were last looked for: a walk of
     /// every control group, and they come and go seldom.
     containers_at: Option<Instant>,
+    /// When the last reading was: the next one's rates are over the time
+    /// since.
+    read_at: Option<Instant>,
 }
+
+/// A live reading older than this is no difference to take rates from: a
+/// viewer back from the past reads twice, and shows the second.
+const STALE: Duration = Duration::from_secs(15);
 
 /// How often the containers there are are looked for again.
 const CONTAINERS: Duration = Duration::from_secs(30);
@@ -90,6 +97,7 @@ impl Live {
             processes: ProcessCollector::new(root.clone(), options, Units::from_system(), boot),
             units: UnitCollector::new(root),
             containers_at: None,
+            read_at: None,
         })
     }
 
@@ -102,6 +110,7 @@ impl Live {
     /// has levels and no rates.
     fn read(&mut self) -> Snapshot {
         let now = Instant::now();
+        self.read_at = Some(now);
         let wall = epoch_now();
         let mut batch = MetricBatch::new(wall as i64);
         self.system.collect(now, &mut batch);
@@ -132,6 +141,11 @@ struct Watch {
     within: f64,
     /// When the timeline was read, and of which stretch.
     timeline_read: Option<(Instant, (f64, f64))>,
+    /// Whether what is on the screen is a live reading, and not the
+    /// moment gone back to before.
+    shown_live: bool,
+    /// How often the live view is read.
+    refresh: Duration,
     /// Where the store was when it was last read: what was read of it is
     /// read again only when it has moved.
     seen: Option<[i64; 3]>,
@@ -192,6 +206,8 @@ impl Watch {
             width: 100,
             within: WITHIN * SPACING,
             timeline_read: None,
+            shown_live: false,
+            refresh: Duration::from_secs(args.refresh),
             seen: None,
             history_read: None,
             hunt: None,
@@ -223,8 +239,18 @@ impl Watch {
             self.pace();
         }
         let mut error = None;
+        self.shown_live = self.state.at.is_none();
         self.snapshot = match self.state.at {
-            None => self.live.read(),
+            None => {
+                let stale = STALE.max(self.refresh * 2);
+                if self.live.read_at.is_none_or(|at| at.elapsed() > stale) {
+                    // Back from the past: rates over the time away would
+                    // be an average of it.
+                    self.live.read();
+                    std::thread::sleep(Duration::from_millis(500));
+                }
+                self.live.read()
+            }
             Some(at) => {
                 let mut source = self.store.at(at, self.within);
                 let snapshot = Snapshot::read(at, &mut source);
@@ -902,7 +928,7 @@ pub fn watch(args: &WatchArgs) -> Result<()> {
                 // The moment is the one read: only what goes with the row.
                 watch.read_detail();
             } else if changed == Changed::Moment {
-                if watch.state.is_live() && read_at.elapsed() < refresh {
+                if watch.state.is_live() && watch.shown_live && read_at.elapsed() < refresh {
                     // Now has been read already; only what goes with it
                     // has changed.
                     watch.read_detail();
