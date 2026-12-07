@@ -283,6 +283,19 @@ pub fn unit_name(
         return unit_name(owner, user_of, &Containers::default());
     }
     let name = normalize(&unescape(last));
+    // A unit inside another, not a user's manager: a container or machine
+    // running a systemd of its own, whose system.slice and services are
+    // not the host's. They are named within it.
+    let outer = ancestors.iter().rposition(|component| {
+        matches!(kind(component), Some(Kind::Service | Kind::Scope))
+            && manager_uid(std::iter::once(*component)).is_none()
+    });
+    if let Some(outer) = outer {
+        let outer_path = format!("/{}", ancestors[..=outer].join("/"));
+        if let Some(outer_name) = unit_name(&outer_path, user_of, containers) {
+            return Some(format!("{outer_name}/{name}"));
+        }
+    }
     Some(match manager_uid(ancestors.iter().copied()) {
         Some(uid) => format!("{}/{name}", user_of(uid)),
         None => name,
@@ -565,6 +578,47 @@ mod tests {
             None
         );
         assert_eq!(unit_name("/", &mut users, &none), None);
+    }
+
+    #[test]
+    fn a_systemd_inside_a_container_or_machine_names_its_units_within_it() {
+        let mut users = named;
+        let none = Containers::default();
+        // An nspawn machine, with a system of its own.
+        let machine = "/machine.slice/machine-web.scope/payload";
+        assert_eq!(
+            unit_name(
+                &format!("{machine}/system.slice/sshd.service"),
+                &mut users,
+                &none
+            )
+            .as_deref(),
+            Some("machine-web.scope/sshd.service")
+        );
+        assert_eq!(
+            unit_name(&format!("{machine}/system.slice"), &mut users, &none).as_deref(),
+            Some("machine-web.scope/system.slice")
+        );
+        // A user's units are still the user's, under their manager.
+        assert_eq!(
+            unit_name(
+                "/user.slice/user-1000.slice/user@1000.service/app.slice/caddy.service",
+                &mut users,
+                &none
+            )
+            .as_deref(),
+            Some("mark/caddy.service")
+        );
+        // And a process in one is in that one.
+        assert_eq!(
+            unit_of(
+                &format!("{machine}/system.slice/sshd.service"),
+                &mut users,
+                &none
+            )
+            .as_deref(),
+            Some("machine-web.scope/sshd.service")
+        );
     }
 
     #[test]
