@@ -309,6 +309,7 @@ impl Watch {
                             .iter()
                             .filter(|job| self.state.wants(&[&job.said]))
                             .collect();
+                        self.state.select_anchor(rows.iter().map(|job| job.started));
                         self.state.clamp(rows.len());
                         if let Some(selected) = rows.get(self.state.selected()) {
                             let trace = selected.trace.clone();
@@ -338,7 +339,20 @@ impl Watch {
                 }
                 release_freed_memory();
             }
-            Tab::Exits => self.read_exits(until, span),
+            Tab::Exits => {
+                self.read_exits(until, span);
+                let state = &self.state;
+                let rows: Vec<f64> = self
+                    .detail
+                    .exits
+                    .iter()
+                    .filter(|exit| {
+                        state.wants(&[&exit.command, &exit.unit, &exit.status, &exit.user])
+                    })
+                    .map(|exit| exit.at)
+                    .collect();
+                self.state.select_anchor(rows);
+            }
         }
     }
 

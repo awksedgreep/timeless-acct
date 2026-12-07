@@ -104,6 +104,9 @@ pub struct State {
     window: usize,
     /// Seconds between the store's samples: the smallest step in time.
     pub step: f64,
+    /// The moment of the row a move was made for, to select it once the
+    /// rows of the moment moved to are read.
+    pub anchor: Option<f64>,
 }
 
 impl State {
@@ -124,6 +127,7 @@ impl State {
             message: None,
             window: 1,
             step: step.max(1.0),
+            anchor: None,
         }
     }
 
@@ -132,16 +136,32 @@ impl State {
         WINDOWS[self.window]
     }
 
-    /// Go to a moment, as near as the store holds one. `range` is the
-    /// first and last moments it holds.
+    /// Go to the moment of a row, an exit's end or a job's start: the
+    /// first sample at or after it, so that the row is among what ended,
+    /// or began, up to then, and is the row selected there. `range` is
+    /// the first and last moments the store holds.
     pub fn go_to(&mut self, at: f64, range: Option<(f64, f64)>) {
         let Some((first, last)) = range else {
             return;
         };
-        let at = (at / self.step).floor() * self.step;
-        self.at = if at > last { None } else { Some(at.max(first)) };
-        // What ended then is what ended last, up to then.
+        let after = (at / self.step).ceil() * self.step;
+        self.at = if after > last {
+            None
+        } else {
+            Some(after.max(first))
+        };
         self.selected[self.tab.index()] = 0;
+        self.anchor = Some(at);
+    }
+
+    /// Select the row of the moment a move was made for, among `rows`
+    /// moments, once they are read.
+    pub fn select_anchor(&mut self, rows: impl IntoIterator<Item = f64>) {
+        if let Some(anchor) = self.anchor.take() {
+            if let Some(index) = rows.into_iter().position(|at| at == anchor) {
+                self.selected[self.tab.index()] = index;
+            }
+        }
     }
 
     pub fn is_live(&self) -> bool {
@@ -756,8 +776,14 @@ mod tests {
         assert_eq!(press(&mut state, "m"), Changed::Go);
         // By whoever knows when the row was.
         state.go_to(3217.4, RANGE);
-        assert_eq!(state.at, Some(3210.0));
+        // The sample after it, with the row among what ended by then.
+        assert_eq!(state.at, Some(3220.0));
         assert_eq!(state.selected(), 0);
+        state.select_anchor([3219.0, 3218.2, 3217.4, 3001.0]);
+        assert_eq!(state.selected(), 2);
+        // Once.
+        state.select_anchor([3217.4]);
+        assert_eq!(state.selected(), 2);
         state.go_to(9999.0, RANGE);
         assert!(state.is_live());
         state.go_to(5.0, RANGE);
