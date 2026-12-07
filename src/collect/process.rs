@@ -156,13 +156,17 @@ impl Tracked {
 /// time it is counted from is in whole seconds.
 const BOOT_ROUNDING: f64 = 1.0;
 
-/// CPU that a process used after it was last sampled and before it exited.
-/// Without it, the last interval of every process would go unaccounted.
-#[derive(Debug, Clone)]
+/// CPU, and storage I/O, that a process used after it was last sampled
+/// and before it exited. Without it, the last interval of every process
+/// would go unaccounted.
+#[derive(Debug, Clone, Default)]
 pub struct ExitedCpu {
     pub group: String,
     pub user: String,
     pub cpu_seconds: f64,
+    /// Bytes read and written, where they are known: of a process never
+    /// sampled, all of them; of one sampled, those since.
+    pub io: Option<(f64, f64)>,
 }
 
 #[derive(Debug, Default)]
@@ -370,12 +374,18 @@ impl ProcessCollector {
                 // see, and nothing of it has been counted.
                 let born_this_interval = previous_wall
                     .is_some_and(|previous| tracked.start_epoch >= previous - BOOT_ROUNDING);
-                let cpu = if born_this_interval {
-                    tracked.cpu_seconds()
+                let (cpu, io) = if born_this_interval {
+                    (
+                        tracked.cpu_seconds(),
+                        tracked
+                            .last
+                            .io
+                            .map(|io| (io.read_bytes as f64, io.write_bytes as f64)),
+                    )
                 } else {
-                    0.0
+                    (0.0, None)
                 };
-                add_to_totals(&mut groups, &mut users, &tracked, cpu, None);
+                add_to_totals(&mut groups, &mut users, &tracked, cpu, io);
                 sweep
                     .cgroups
                     .entry(tracked.cgroup.clone())
@@ -599,8 +609,17 @@ impl ProcessCollector {
         }
 
         for exit in exited {
-            groups.entry(exit.group.clone()).or_default().cpu_seconds += exit.cpu_seconds;
-            users.entry(exit.user.clone()).or_default().cpu_seconds += exit.cpu_seconds;
+            for total in [
+                groups.entry(exit.group.clone()).or_default(),
+                users.entry(exit.user.clone()).or_default(),
+            ] {
+                total.cpu_seconds += exit.cpu_seconds;
+                if let Some((read, write)) = exit.io {
+                    total.read_bytes += read;
+                    total.write_bytes += write;
+                    total.io_seen = true;
+                }
+            }
         }
         self.push_totals(batch, groups, users, interval);
 
@@ -1042,6 +1061,7 @@ mod tests {
                 comm: "rustc",
                 start_ticks: 99_950,
                 utime: 200,
+                read_bytes: 1_000_000,
                 ..Proc::default()
             },
         );
@@ -1055,6 +1075,11 @@ mod tests {
         assert_eq!(
             value(&second, "procgroup_cpu_pct", "comm", "rustc"),
             Some(20.0)
+        );
+        // Its I/O too, all of it since it began.
+        assert_eq!(
+            value(&second, "procgroup_io_read_bytes_per_sec", "comm", "rustc"),
+            Some(100_000.0)
         );
     }
 
@@ -1157,11 +1182,13 @@ mod tests {
                 group: "cc1".into(),
                 user: "root".into(),
                 cpu_seconds: 3.0,
+                io: Some((1_000_000.0, 4_000_000.0)),
             },
             ExitedCpu {
                 group: "cc1".into(),
                 user: "root".into(),
                 cpu_seconds: 2.0,
+                io: None,
             },
         ];
         let mut batch = MetricBatch::new(2);
@@ -1184,6 +1211,15 @@ mod tests {
         assert_eq!(
             value(&batch, "procuser_cpu_pct", "user", "root"),
             Some(50.0)
+        );
+        // And its I/O, where it was known.
+        assert_eq!(
+            value(&batch, "procgroup_io_write_bytes_per_sec", "comm", "cc1"),
+            Some(400_000.0)
+        );
+        assert_eq!(
+            value(&batch, "procgroup_io_read_bytes_per_sec", "comm", "cc1"),
+            Some(100_000.0)
         );
     }
 

@@ -684,10 +684,22 @@ impl Engine {
                 None => group_name(&exit.comm, kernel_thread).to_string(),
             };
             let sampled = tracked.as_ref().map_or(0.0, Tracked::cpu_seconds);
+            // I/O since it was last read; all of it if it never was. One
+            // whose I/O was not this user's to read has none counted, as
+            // in every interval before.
+            let io = match tracked.as_ref().map(Tracked::io) {
+                None => Some((exit.read_bytes as f64, exit.write_bytes as f64)),
+                Some(Some(last)) => Some((
+                    exit.read_bytes.saturating_sub(last.read_bytes) as f64,
+                    exit.write_bytes.saturating_sub(last.write_bytes) as f64,
+                )),
+                Some(None) => None,
+            };
             exited.push(ExitedCpu {
                 group,
                 user: user.clone(),
                 cpu_seconds: (exit.cpu_seconds() - sampled).max(0.0),
+                io,
             });
             let record = exit_event(&exit, tracked.as_ref(), known, &user);
             if let Some(lineage) = &mut self.parts.lineage {
