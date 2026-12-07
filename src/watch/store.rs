@@ -875,7 +875,9 @@ fn exit_of(ts: i64, level: String, record: &str) -> Option<Exit> {
 }
 
 /// Records the store is asked for at once. At the ten kilobytes it takes
-/// to hand one over, a fifth of a gigabyte while a page is read.
+/// to hand one over, a fifth of a gigabyte while a page is read: the
+/// engine collects an ordered page whole, as full rows (timeless-libsql
+/// #315; measured again on the engine at efadcc8, 9 KB a record).
 const PAGE: usize = if cfg!(test) { 2_000 } else { 20_000 };
 
 /// A page of records: what it had of what was wanted, and where it ended.

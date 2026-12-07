@@ -54,6 +54,8 @@ const ROWS: usize = 200;
 /// How long a job may have been running and still be one: the store's
 /// rule for what is one trace, unless its collector says another.
 const JOB: f64 = 3600.0;
+/// How often what filtered reads of jobs took is given back, at most.
+const RELEASE_EVERY: Duration = Duration::from_secs(30);
 /// How long the first of a reading of the records may take before the
 /// screen is drawn with what it found.
 const FIRST_READING: Duration = Duration::from_millis(150);
@@ -149,6 +151,8 @@ struct Watch {
     refresh: Duration,
     /// How long a job may run, as the collector writing the store has it.
     job_age: f64,
+    /// When what a filtered read of jobs took was last given back.
+    released: Option<Instant>,
     /// Where the store was when it was last read: what was read of it is
     /// read again only when it has moved.
     seen: Option<[i64; 3]>,
@@ -212,6 +216,7 @@ impl Watch {
             shown_live: false,
             refresh: Duration::from_secs(args.refresh),
             job_age: JOB,
+            released: None,
             seen: None,
             history_read: None,
             hunt: None,
@@ -439,7 +444,15 @@ impl Watch {
                     }
                     Err(error) => self.detail.error = Some(format!("{error:#}")),
                 }
-                release_freed_memory();
+                // A read with a filter took in all that every job said, and
+                // is worth giving back; two hundred rows without one are
+                // not, and every two seconds would be a heap walk each.
+                if !self.state.filter.is_empty()
+                    && self.released.is_none_or(|at| at.elapsed() >= RELEASE_EVERY)
+                {
+                    release_freed_memory();
+                    self.released = Some(Instant::now());
+                }
             }
             Tab::Exits => {
                 self.read_exits(until, span);
