@@ -17,6 +17,7 @@ use crate::query::{nodes, open, tree};
 use crate::sink::embedded::{
     release_freed_memory, LOGS_DB, LOGS_TABLE, METRICS_DB, METRICS_TABLE, TRACES_DB, TRACES_TABLE,
 };
+use crate::text::printable;
 
 use super::data::{Series, Source};
 
@@ -665,10 +666,12 @@ impl Store {
                 Some((_, name, service, attributes)) => (name, service, attributes),
                 None => continue,
             };
-            let unit = attributes["process.unit"]
-                .as_str()
-                .map(str::to_string)
-                .unwrap_or_else(|| service.rsplit('/').next().unwrap_or("-").to_string());
+            let unit = printable(
+                attributes["process.unit"]
+                    .as_str()
+                    .unwrap_or_else(|| service.rsplit('/').next().unwrap_or("-")),
+            )
+            .into_owned();
             jobs.push(Job {
                 started: job.first as f64 / 1e9,
                 duration: (job.end - job.first).max(0) as f64 / 1e9,
@@ -716,6 +719,7 @@ fn job_command(name: &str, attributes: &Value, width: usize) -> String {
 }
 
 fn shorten(text: &str, width: usize) -> String {
+    let text = printable(text);
     if width == 0 || text.chars().count() <= width {
         return text.to_string();
     }
@@ -747,7 +751,7 @@ fn exit_of(ts: i64, level: String, record: &str) -> Option<Exit> {
     if record["kind"] != "exit" {
         return None;
     }
-    let text = |key: &str| record[key].as_str().unwrap_or("").to_string();
+    let text = |key: &str| printable(record[key].as_str().unwrap_or("")).into_owned();
     Some(Exit {
         at: ts as f64 / 1e6,
         name: text("service"),
@@ -987,6 +991,22 @@ mod tests {
         sink.close().unwrap();
         drop(sink);
         Store::open(&fixture.path("data"), None).unwrap()
+    }
+
+    #[test]
+    fn a_record_is_read_with_what_a_terminal_acts_on_written_out() {
+        let record = serde_json::json!({
+            "kind": "exit",
+            "service": "sleep",
+            "user": "eve\u{1b}[2J",
+            "status": "0",
+            "unit": "x\u{202e}.service",
+            "cmdline": "sleep \u{1b}]0;owned\u{7} 1",
+        });
+        let exit = exit_of(0, "info".into(), &record.to_string()).unwrap();
+        assert_eq!(exit.command, "sleep \\x1b]0;owned\\x07 1");
+        assert_eq!(exit.user, "eve\\x1b[2J");
+        assert_eq!(exit.unit, "x\\u{202e}.service");
     }
 
     #[test]

@@ -25,6 +25,8 @@ mod sink;
 mod taskstats;
 #[cfg(test)]
 mod testutil;
+#[cfg(feature = "embedded")]
+mod text;
 #[cfg(feature = "watch")]
 mod watch;
 

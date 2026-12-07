@@ -8,6 +8,7 @@ use ratatui::Frame;
 
 use crate::accounting::{human_bytes, human_duration};
 use crate::clock;
+use crate::text::has_acted_on;
 
 use super::data::Snapshot;
 use super::state::{Sort, State, Tab};
@@ -85,6 +86,18 @@ fn heat(value: Option<f64>, warm: f64, hot: f64) -> Style {
 }
 
 pub fn draw(frame: &mut Frame, state: &mut State, snapshot: &Snapshot, detail: &Detail) {
+    draw_all(frame, state, snapshot, detail);
+    // What a process named itself is escaped where it is read; a name
+    // that is also a key (a unit's, a process's) is drawn as it is. Last,
+    // nothing a terminal would act on reaches it, whatever drew it.
+    for cell in frame.buffer_mut().content.iter_mut() {
+        if has_acted_on(cell.symbol()) {
+            cell.set_symbol("\u{fffd}");
+        }
+    }
+}
+
+fn draw_all(frame: &mut Frame, state: &mut State, snapshot: &Snapshot, detail: &Detail) {
     let [header, tabs, body, keys] = Layout::vertical([
         Constraint::Length(6),
         Constraint::Length(1),
@@ -1015,6 +1028,25 @@ mod tests {
             reach: 3600.0,
             ..Detail::default()
         }
+    }
+
+    #[test]
+    fn nothing_a_terminal_acts_on_reaches_it() {
+        let mut state = State::new(None, 10.0);
+        let mut detail = detail();
+        // As a key is drawn, unescaped: whatever drew it, the frame
+        // carries none of it.
+        detail.exits = vec![Exit {
+            at: 1_753_000_200.0,
+            pid: 4242,
+            status: "0".into(),
+            command: "sleep \x1b]0;owned\x07 \u{9b}2J 1".into(),
+            ..Exit::default()
+        }];
+        state.tab = Tab::Exits;
+        let text = screen(&mut state, &snapshot(), &detail);
+        assert!(text.contains("4242"), "{text}");
+        assert!(!has_acted_on(&text.replace('\n', "")), "{text:?}");
     }
 
     #[test]

@@ -9,6 +9,7 @@
 use std::collections::{BTreeMap, HashMap};
 
 use crate::model::MetricBatch;
+use crate::text::printable;
 
 /// The series of one metric at a moment: each one's labels, and its value.
 pub type Series = Vec<(BTreeMap<String, String>, f64)>;
@@ -246,7 +247,8 @@ impl Snapshot {
             .into_iter()
             .filter_map(|(labels, cpu)| {
                 let name = labels.get("proc")?.clone();
-                let label = |key: &str| labels.get(key).cloned().unwrap_or_default();
+                let label =
+                    |key: &str| printable(labels.get(key).map_or("", String::as_str)).into_owned();
                 Some(Process {
                     pid: label("pid"),
                     user: label("user"),

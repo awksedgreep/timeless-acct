@@ -21,6 +21,7 @@ use crate::sink::embedded::{
     self, LOGS_DB, LOGS_TABLE, METRICS_DB, METRICS_TABLE, TRACES_DB, TRACES_TABLE,
 };
 use crate::taskstats::epoch_now;
+use crate::text::printable;
 
 pub(crate) fn open(dir: &Path, name: &str) -> Result<Connection> {
     let path = dir.join(name);
@@ -209,7 +210,7 @@ pub fn top(args: &TopArgs) -> Result<()> {
         "PID", "USER", "CPU%", "MEM", "THR", "READ/s", "WRITE/s", "TIME"
     );
     for row in rows.iter().take(args.count) {
-        let label = |key: &str| row.labels[key].as_str().unwrap_or("-");
+        let label = |key: &str| printable(row.labels[key].as_str().unwrap_or("-"));
         let rate = |map: &HashMap<String, (Value, f64)>| match value(map, &row.id) {
             Some(bytes) => human_bytes(bytes as u64),
             None => "-".into(),
@@ -306,6 +307,7 @@ pub fn exits(args: &ExitsArgs) -> Result<()> {
             continue;
         }
         let text = |key: &str| record[key].as_str().unwrap_or("-");
+        let shown_text = |key: &str| printable(text(key));
         let number = |key: &str| record[key].as_f64().unwrap_or(0.0);
 
         if args.summary {
@@ -331,15 +333,15 @@ pub fn exits(args: &ExitsArgs) -> Result<()> {
         }
         shown += 1;
         let command = match record["cmdline"].as_str() {
-            Some(cmdline) if !cmdline.is_empty() => cmdline,
-            _ => text("service"),
+            Some(cmdline) if !cmdline.is_empty() => printable(cmdline),
+            _ => shown_text("service"),
         };
         println!(
             "{:<19} {:>8} {:<10.10} {:<9} {:>9} {:>9} {:>9}  {}",
             clock::format(ts as f64 / 1e6),
             record["pid"].as_u64().unwrap_or(0),
-            text("user"),
-            text("status"),
+            shown_text("user"),
+            shown_text("status"),
             human_duration(number("elapsed_seconds")),
             human_duration(number("cpu_seconds")),
             human_bytes(number("peak_rss_bytes") as u64),
@@ -387,7 +389,7 @@ pub fn exits(args: &ExitsArgs) -> Result<()> {
                 human_bytes(t.peak_rss),
                 human_bytes(t.read),
                 human_bytes(t.write),
-                name
+                printable(name)
             );
         };
         for (name, total) in totals.iter().take(args.count) {
@@ -432,7 +434,10 @@ impl Node {
     }
 }
 
+/// `text` made printable, in at most `width` characters if `width` is
+/// not 0.
 fn shorten(text: &str, width: usize) -> String {
+    let text = printable(text);
     if width == 0 || text.chars().count() <= width {
         return text.to_string();
     }
@@ -508,7 +513,7 @@ fn draw(
             line.push_str(&format!(", {}", human_bytes(rss)));
         }
         if node.failed {
-            line.push_str(&format!("  [{}]", node.ending));
+            line.push_str(&format!("  [{}]", printable(&node.ending)));
         }
         out.push(line);
         draw(
@@ -659,7 +664,7 @@ pub fn trees(args: &TreesArgs) -> Result<()> {
             } else {
                 String::new()
             },
-            units.join(", "),
+            printable(&units.join(", ")),
             hex(trace),
         );
         for line in tree(all, args.max_processes, args.width) {
@@ -870,6 +875,23 @@ mod tests {
                 "process.peak_rss_bytes": 10_485_760,
             }),
         }
+    }
+
+    #[test]
+    fn a_job_is_drawn_with_what_a_terminal_acts_on_written_out() {
+        let all = [
+            node(1, None, "sh -c \x1b[2J\x1b[H", false),
+            node(2, Some(1), "printf \x1b]52;c;aGk=\x07", true),
+        ];
+        let lines = tree(&all, 60, 72);
+        assert!(lines[0].starts_with("sh -c \\x1b[2J\\x1b[H  "), "{lines:?}");
+        assert!(
+            lines[1].starts_with("└─ printf \\x1b]52;c;aGk=\\x07  "),
+            "{lines:?}"
+        );
+        // Shortened after it is written out, so that the width holds.
+        let narrow = tree(&all[..1], 60, 10);
+        assert_eq!(narrow[0].split("  ").next().unwrap(), "sh -c \\x1…");
     }
 
     #[test]
