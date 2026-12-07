@@ -122,6 +122,10 @@ impl UnitCollector {
         for (path, name, tasks) in groups {
             let dir = self.base.join(path.trim_start_matches('/'));
             let counters = self.read_counters(&dir);
+            if tasks == 0 {
+                readings.insert(path, counters);
+                continue;
+            }
             let total = totals.entry(name).or_default();
 
             total.tasks += tasks;
@@ -277,8 +281,13 @@ impl UnitCollector {
             if kind(&component).is_some() {
                 match number(&dir, "pids.current") {
                     // A count of everything at and below the group: where
-                    // it is zero, there is nothing below to look for.
-                    Some(0) => continue,
+                    // it is zero, there is nothing below to look for. Its
+                    // counters are still read, and not reported, so that
+                    // when something runs in it again only that is counted.
+                    Some(0) => {
+                        found.push((child, String::new(), 0));
+                        continue;
+                    }
                     Some(tasks) => {
                         let users = &mut self.users;
                         let name = unit_name(
@@ -819,6 +828,32 @@ mod tests {
         // A service by its name, and the sum of a user's units by what
         // the kernel counts in it.
         assert_eq!(kind("user@0.service"), ["manager"]);
+    }
+
+    #[test]
+    fn a_unit_that_was_empty_for_a_while_counts_only_what_it_uses_since() {
+        let fixture = fixture("units_idle");
+        let mut collector = UnitCollector::new(fixture.root()).unwrap();
+        let start = Instant::now();
+        let busy = |cpu_usec, tasks| Group {
+            path: "system.slice/files.service",
+            tasks,
+            cpu_usec,
+            ..Group::default()
+        };
+        write(&fixture, &busy(300_000_000, 2));
+        collector.collect(start, &HashMap::new(), &mut MetricBatch::new(1));
+        // Everything in it ends; it stays, with what it used.
+        write(&fixture, &busy(315_000_000, 0));
+        let mut batch = MetricBatch::new(2);
+        collector.collect(start + Duration::from_secs(10), &HashMap::new(), &mut batch);
+        assert_eq!(value(&batch, "unit_cpu_pct", "files.service"), None);
+        // Something runs in it again, and uses a second in ten.
+        write(&fixture, &busy(316_000_000, 1));
+        let mut batch = MetricBatch::new(3);
+        collector.collect(start + Duration::from_secs(20), &HashMap::new(), &mut batch);
+        let cpu = value(&batch, "unit_cpu_pct", "files.service").unwrap();
+        assert!((cpu - 10.0).abs() < 1e-9, "{cpu}");
     }
 
     #[test]
