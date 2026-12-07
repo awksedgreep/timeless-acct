@@ -43,6 +43,22 @@
   there.
 - Readers say which store they read when there is more than one they
   could have, and an empty answer names the store it came from.
+- Times: a time of day alone is the last one there was (`23:00` just
+  after midnight is yesterday's); `Z` and `+02:00` offsets are taken; an
+  all-digit time before 2001 is refused rather than read as 1970; a
+  refusal names its flag and says what would do.
+- `exits` and `trees`: a process killed by SIGPIPE (`yes | head`) is not
+  a failure; `--comm` matches a name longer than the 15 characters the
+  kernel keeps; `--status` takes `segv`, `sigsegv` and `SIG11`.
+- `trees --unit` is on whichever host the store holds, `--host` is a
+  filter of its own, and jobs are listed in the order their headers say.
+  `exits` has `--width`, and `--summary` takes half the time.
+- The unit's sandbox: `systemd-analyze security` scores it 2.3 (OK),
+  from 5.8; it starts after `time-sync.target`, and has 90 seconds to
+  stop.
+- The http sink trusts the host's certificate store.
+- The engine is pinned to a commit, not its main branch; the crate needs
+  Rust 1.88; CI checks every push.
 
 ### Fixed
 
@@ -72,7 +88,27 @@
 - A network filesystem that does not answer no longer stops collection:
   its fill level is asked for on a thread of its own, with half a second
   to answer.
-- Maintenance and flushing go on past a step that fails, and say each.
+- Maintenance and flushing go on past a step that fails, and say each;
+  what is held is flushed before each maintenance pass.
+- `watch`: SIGTERM and SIGHUP give the terminal back, Ctrl-Z suspends
+  it, and the keys fit 24 rows. Back to live shows now, with rates over
+  the last few seconds rather than the time away. A store that could not
+  be read says so, rather than that the collector was not running. A
+  store read while stopped is read again once a collector starts. Ended
+  jobs stay while a filter is typed, and a running job is what the
+  collector's `--trace-max-age` says it is.
+- A wall clock stepped back no longer stops collection for the length of
+  the step.
+- Without `/sys`, exits are heard from every CPU, not CPU 0 alone.
+- A command line is read as far as it is kept, not to its megabytes, on
+  the thread exec events wait on.
+- A user's name is asked again: a `DynamicUser=` uid kept the name of
+  the first service lent it.
+- The threads of a process whose last record was lost are not added into
+  the next process given its pid.
+- A new process's first seconds of CPU are in the totals.
+- A store over its limit is not pruned for a log a reader holds open.
+- A carriage return in a label is stored as one, as in the record.
 
 
 ## 0.2.5
