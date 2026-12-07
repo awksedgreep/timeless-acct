@@ -24,6 +24,13 @@ use crate::taskstats::epoch_now;
 use crate::text::printable;
 
 pub(crate) fn open(dir: &Path, name: &str) -> Result<Connection> {
+    Ok(open_as(dir, name)?.0)
+}
+
+/// A database of a store, opened to read, and whether it was opened as
+/// immutable: as it stood, with no collector writing it, and blind to
+/// what one that starts later writes.
+pub(crate) fn open_as(dir: &Path, name: &str) -> Result<(Connection, bool)> {
     let path = dir.join(name);
     match path.try_exists() {
         Ok(true) => {}
@@ -39,6 +46,7 @@ pub(crate) fn open(dir: &Path, name: &str) -> Result<Connection> {
         ),
     }
     // Without the owner lease: a reader takes nothing from the collector.
+    let mut immutable = false;
     let connection = match read_only(&path, false) {
         Ok(connection) => connection,
         // A WAL database is read through an index of its log, which SQLite
@@ -46,12 +54,15 @@ pub(crate) fn open(dir: &Path, name: &str) -> Result<Connection> {
         // that may not write in the directory, a member of the store's group
         // or a read-only mount, cannot make it again; with no one writing,
         // the database is all there is, and may be read as it stands.
-        Err(error) if !embedded::is_owned(&path) => read_only(&path, true).map_err(|_| error)?,
+        Err(error) if !embedded::is_owned(&path) => {
+            immutable = true;
+            read_only(&path, true).map_err(|_| error)?
+        }
         Err(error) => return Err(error),
     };
     timeless_ext::register_telemetry(&connection)
         .map_err(|error| anyhow::anyhow!("register the timeless engine: {error}"))?;
-    Ok(connection)
+    Ok((connection, immutable))
 }
 
 /// Open a database for reading, and read from it: SQLite opens lazily,

@@ -13,7 +13,7 @@ use rusqlite::{params, Connection};
 use serde_json::Value;
 
 use crate::accounting::human_duration;
-use crate::query::{nodes, open, tree};
+use crate::query::{nodes, open, open_as, tree};
 use crate::sink::embedded::{
     release_freed_memory, LOGS_DB, LOGS_TABLE, METRICS_DB, METRICS_TABLE, TRACES_DB, TRACES_TABLE,
 };
@@ -112,17 +112,42 @@ pub struct Store {
     /// The host watched, if one was asked for. A store of one host needs
     /// no filter; a store of many shows one at a time.
     host: Option<String>,
+    /// Where it is, and whether it was opened as it stood, with no
+    /// collector writing it: one that starts later is not seen until it
+    /// is opened again.
+    dir: std::path::PathBuf,
+    immutable: bool,
 }
 
 impl Store {
     pub fn open(dir: &Path, host: Option<&str>) -> Result<Self> {
+        let (metrics, immutable) = open_as(dir, METRICS_DB)?;
         Ok(Self {
-            metrics: open(dir, METRICS_DB)?,
+            metrics,
             logs: open(dir, LOGS_DB)?,
             // A store written before spans were kept has none.
             traces: open(dir, TRACES_DB).ok(),
             host: host.map(str::to_string),
+            dir: dir.to_path_buf(),
+            immutable,
         })
+    }
+
+    /// Open the store again if it was opened as it stood and a collector
+    /// has since started writing it. Whether it was.
+    pub fn reopen_if_written(&mut self) -> bool {
+        if !self.immutable || !crate::sink::embedded::is_owned(&self.dir.join(METRICS_DB)) {
+            return false;
+        }
+        match Store::open(&self.dir, self.host.as_deref()) {
+            // Read as it is written, unless this reader cannot: then as it
+            // stands now, and again when asked.
+            Ok(store) => {
+                *self = store;
+                true
+            }
+            Err(_) => false,
+        }
     }
 
     /// The metrics filter selecting this host, if one was asked for.
@@ -1089,6 +1114,53 @@ mod tests {
         assert_eq!(exit.command, "sleep \\x1b]0;owned\\x07 1");
         assert_eq!(exit.user, "eve\\x1b[2J");
         assert_eq!(exit.unit, "x\\u{202e}.service");
+    }
+
+    #[test]
+    fn a_store_read_as_it_stood_is_read_again_once_a_collector_writes_it() {
+        use std::os::unix::fs::PermissionsExt;
+        // SAFETY: geteuid has no preconditions.
+        if unsafe { libc::geteuid() } == 0 {
+            return; // root writes where it likes, and is never refused
+        }
+        let fixture = Fixture::new("watch_store_reopen");
+        let dir = fixture.path("data");
+        let options = EmbeddedOptions {
+            dir: dir.clone(),
+            ..EmbeddedOptions::default()
+        };
+        let write = |sink: &mut EmbeddedSink, at: i64| {
+            let mut metrics = MetricBatch::new(at);
+            metrics.samples = batch().samples;
+            sink.write(
+                "host-a",
+                &Tick {
+                    metrics: &metrics,
+                    events: &[],
+                    spans: &[],
+                },
+            )
+            .unwrap();
+            sink.flush().unwrap();
+        };
+        let mut sink = EmbeddedSink::open(&options).unwrap();
+        write(&mut sink, 1_753_000_000);
+        drop(sink);
+
+        // Stopped, and in a directory this reader may not write in, as a
+        // member of the store's group: read as it stands.
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o500)).unwrap();
+        let mut store = Store::open(&dir, None).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(store.immutable);
+        assert!(!store.reopen_if_written());
+
+        // A collector starts, and writes.
+        let mut sink = EmbeddedSink::open(&options).unwrap();
+        write(&mut sink, 1_753_000_060);
+        assert!(store.reopen_if_written());
+        assert!(!store.immutable);
+        assert_eq!(store.range().unwrap().last, 1_753_000_060.0);
     }
 
     #[test]

@@ -218,6 +218,9 @@ impl Watch {
     /// if it has, how far it now reaches, and nothing kept of the last
     /// reading of it.
     fn store_moved(&mut self) -> bool {
+        if self.store.reopen_if_written() {
+            self.seen = None;
+        }
         let version = self.store.version();
         if self.seen == Some(version) {
             return false;
