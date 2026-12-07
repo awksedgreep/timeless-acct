@@ -17,7 +17,7 @@ timeless-acct exits --since -1h --summary --by unit
 timeless-acct trees --since -1h                 # jobs, as trees
 timeless-acct trees --comm rustc --failed       # builds in which something failed
 timeless-acct trees --unit mark/timeless-stack.service --width 0
-timeless-acct trees --unit caddy.service --host web-2   # of a store that holds another host's
+timeless-acct trees --unit caddy.service --host web-2   # of a store that holds more than one host's
 ```
 
 ```text

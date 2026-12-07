@@ -376,6 +376,10 @@ pub struct ExitsArgs {
     /// How many to show, most recent first; or how many totals
     #[arg(short = 'n', long, default_value_t = 50)]
     pub count: usize,
+
+    /// How much of a command line to show; 0, the default, for all of it
+    #[arg(long, default_value_t = 0, value_name = "CHARACTERS")]
+    pub width: usize,
 }
 
 #[cfg(feature = "embedded")]
@@ -412,8 +416,8 @@ pub struct TreesArgs {
     #[arg(long)]
     pub unit: Option<String>,
 
-    /// The host the unit is on [default: this one]
-    #[arg(long, requires = "unit")]
+    /// Only jobs with a process on this host [default: any]
+    #[arg(long)]
     pub host: Option<String>,
 
     /// Only jobs in which something failed

@@ -352,8 +352,8 @@ pub fn exits(args: &ExitsArgs) -> Result<()> {
         }
         shown += 1;
         let command = match record["cmdline"].as_str() {
-            Some(cmdline) if !cmdline.is_empty() => printable(cmdline),
-            _ => shown_text("service"),
+            Some(cmdline) if !cmdline.is_empty() => shorten(cmdline, args.width),
+            _ => shown_text("service").to_string(),
         };
         println!(
             "{:<19} {:>8} {:<10.10} {:<9} {:>9} {:>9} {:>9}  {}",
@@ -588,22 +588,35 @@ pub(crate) fn latest_jobs(
         Sql::Integer((since * 1e9) as i64),
         Sql::Integer((until * 1e9) as i64),
     ];
-    // A unit is asked for as the store names it: on its host.
-    let host = match &args.host {
-        Some(host) => host.clone(),
-        None => crate::check::hostname(&crate::procfs::ProcRoot::default()),
-    };
-    let service = args.unit.as_ref().map(|unit| format!("{host}/{unit}"));
+    // A span's service is its host and its unit, `ohm/sshd.service`: a
+    // host has no `/` in its name, so the unit is what follows the first.
+    // A store copied from another host has that host's name, and a unit
+    // asked for alone is on whichever host it is.
     let mut having = Vec::new();
     let comm = args
         .comm
         .as_deref()
         .map(|comm| crate::accounting::as_recorded(comm).to_string());
-    for (column, wanted) in [("name", &comm), ("service", &service)] {
-        if let Some(wanted) = wanted {
-            values.push(Sql::Text(wanted.clone()));
-            having.push(format!("MAX({column} = ?{})", values.len()));
+    let (host_of, unit_of) = (
+        "substr(service, 1, instr(service, '/') - 1)",
+        "substr(service, instr(service, '/') + 1)",
+    );
+    let (host, unit) = (args.host.clone(), args.unit.clone());
+    let mut wanted: Vec<String> = Vec::new();
+    for (column, value) in [("name", comm), (host_of, host), (unit_of, unit)] {
+        if let Some(value) = value {
+            values.push(Sql::Text(value));
+            wanted.push(format!("{column} = ?{}", values.len()));
         }
+    }
+    // Host and unit are had by one process; the command by any.
+    let (by_name, by_place): (Vec<_>, Vec<_>) =
+        wanted.into_iter().partition(|w| w.starts_with("name"));
+    for each in by_name {
+        having.push(format!("MAX({each})"));
+    }
+    if !by_place.is_empty() {
+        having.push(format!("MAX({})", by_place.join(" AND ")));
     }
     if args.failed {
         having.push("MAX(status = 'error')".into());
@@ -636,10 +649,15 @@ pub fn trees(args: &TreesArgs) -> Result<()> {
     let dir = place::to_read(args.data_dir.clone())?;
     let connection = open(&dir, TRACES_DB)?;
 
-    let jobs: Vec<(Vec<u8>, Vec<Node>)> = latest_jobs(&connection, args, since, until)?
+    let mut jobs: Vec<(Vec<u8>, Vec<Node>)> = latest_jobs(&connection, args, since, until)?
         .into_iter()
         .map(|trace| Ok((trace.clone(), nodes(&connection, &trace)?)))
         .collect::<Result<_>>()?;
+    // The jobs most lately at work, shown newest first by when each
+    // began, which is the time its header gives: a shell started this
+    // morning that ran something a minute ago is among them, and below the
+    // jobs begun since.
+    jobs.sort_by_key(|(_, all)| std::cmp::Reverse(all.iter().map(|n| n.start_ns).min()));
 
     if jobs.is_empty() {
         println!("(none)");
