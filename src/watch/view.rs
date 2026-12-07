@@ -860,7 +860,31 @@ fn draw_help(frame: &mut Frame) {
         "",
         "  q          quit",
     ];
+    // The same, for a terminal of 24 rows.
+    const SHORT: [&str; 16] = [
+        "Time",
+        "  ← → , . < > [ ] { }    ten seconds, a minute, ten, an hour, a day",
+        "  home       the first moment in the store      l, end  now",
+        "  t          go to a moment: -15m, 14:30, 2026-09-29 14:30",
+        "  - +        a longer stretch of the timeline, a shorter",
+        "  m          go to the moment of the selected exit or job",
+        "  ▲ the moment looked at   ! ended by a fault   · killed",
+        "Views",
+        "  tab, 1-4   units, processes, jobs, exits",
+        "  ↑ ↓ j k    a row     pgup pgdn  ten rows     g G  first, last",
+        "  enter      open it: a unit's processes, or what a process was",
+        "  esc        back out of a unit",
+        "  s          sort by cpu, memory, i/o, name",
+        "  a          show slices too: the sums of the units in them",
+        "  /          show only what matches",
+        "  q          quit",
+    ];
     let area = frame.area();
+    let text: &[&str] = if area.height >= text.len() as u16 + 2 {
+        &text
+    } else {
+        &SHORT
+    };
     let width = 70.min(area.width);
     let height = (text.len() as u16 + 2).min(area.height);
     let popup = Rect::new(
@@ -871,7 +895,7 @@ fn draw_help(frame: &mut Frame) {
     );
     frame.render_widget(Clear, popup);
     frame.render_widget(
-        Paragraph::new(text.map(Line::raw).to_vec())
+        Paragraph::new(text.iter().map(|line| Line::raw(*line)).collect::<Vec<_>>())
             .block(Block::bordered().title(Span::styled(" keys ", HEAD))),
         popup,
     );
@@ -1089,6 +1113,27 @@ mod tests {
         assert!(!text.contains("LIVE"), "{text}");
         assert!(text.contains(&clock::format(1_753_000_000.0)), "{text}");
         assert!(text.contains("5m00s ago"), "{text}");
+    }
+
+    #[test]
+    fn the_keys_fit_a_terminal_of_twenty_four_rows() {
+        let mut state = State::new(None, 10.0);
+        state.help = true;
+        for (width, height) in [(80, 24), (110, 40)] {
+            let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+            terminal
+                .draw(|frame| draw(frame, &mut state, &snapshot(), &detail()))
+                .unwrap();
+            let text: String = terminal
+                .backend()
+                .buffer()
+                .content
+                .iter()
+                .map(|cell| cell.symbol())
+                .collect();
+            assert!(text.contains("quit"), "{width}x{height}");
+            assert!(text.contains("show only what matches"), "{width}x{height}");
+        }
     }
 
     #[test]
