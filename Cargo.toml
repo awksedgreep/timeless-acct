@@ -40,6 +40,8 @@ crossterm = { version = "0.28", optional = true }
 # Blocking by design: a collector on a fixed tick has no use for a runtime.
 # The host's trust store, so that planes behind an internal CA are reached.
 ureq = { version = "2", features = ["native-certs"], optional = true }
+clap_complete = "4"
+clap_mangen = "0.3"
 
 [profile.release]
 lto = "thin"

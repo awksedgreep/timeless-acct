@@ -39,6 +39,16 @@ pub enum Command {
     /// holds
     #[cfg(feature = "watch")]
     Watch(WatchArgs),
+    /// Print a shell's completions for this command:
+    /// `timeless-acct completions bash > /etc/bash_completion.d/timeless-acct`
+    Completions {
+        #[arg(value_enum)]
+        shell: clap_complete::Shell,
+    },
+    /// Write the manual pages, one for the command and one for each of its
+    /// subcommands, into a directory
+    #[command(hide = true)]
+    Manual { dir: PathBuf },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]

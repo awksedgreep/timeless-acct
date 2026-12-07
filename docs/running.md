@@ -6,13 +6,19 @@ choices it leaves open.
 
 ## The service
 
-`sudo dist/install.sh` puts three things in place, and starts the service:
+`sudo dist/install.sh` puts these in place, and starts the service:
 
 | | |
 |---|---|
 | `/usr/local/bin/timeless-acct` | the binary |
 | `/etc/sysusers.d/timeless-acct.conf` | a `timeless-acct` user and group |
 | `/usr/local/lib/systemd/system/timeless-acct.service` | [the unit](../dist/timeless-acct.service) |
+| `/usr/local/share/man/man1/timeless-acct*.1` | the manual, `man timeless-acct-exits` |
+| `/usr/local/share/{bash-completion,zsh,fish}/…` | completions for each shell |
+
+Elsewhere, `timeless-acct completions bash` (or `zsh`, `fish`,
+`elvish`, `powershell`) prints them, and `timeless-acct manual DIR`
+writes the manual into a directory.
 
 The service runs as the `timeless-acct` user, holding the three
 capabilities it uses and no others, in a sandbox that `systemd-analyze

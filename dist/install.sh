@@ -13,6 +13,10 @@ set -eu
 # leaves it alone.
 unit=/usr/local/lib/systemd/system/timeless-acct.service
 old_unit=/etc/systemd/system/timeless-acct.service
+man=/usr/local/share/man/man1
+bash_completion=/usr/local/share/bash-completion/completions/timeless-acct
+zsh_completion=/usr/local/share/zsh/site-functions/_timeless-acct
+fish_completion=/usr/local/share/fish/vendor_completions.d/timeless-acct.fish
 
 here=$(cd "$(dirname "$0")" && pwd)
 binary=$here/../target/release/timeless-acct
@@ -25,7 +29,9 @@ fi
 if [ "${1:-}" = --uninstall ]; then
     systemctl disable --now timeless-acct 2>/dev/null || true
     rm -f "$unit" "$old_unit" /usr/local/bin/timeless-acct \
-        /etc/sysusers.d/timeless-acct.conf
+        /etc/sysusers.d/timeless-acct.conf \
+        "$bash_completion" "$zsh_completion" "$fish_completion" \
+        "$man"/timeless-acct.1 "$man"/timeless-acct-*.1
     systemctl daemon-reload
     echo "timeless-acct is stopped and removed."
     echo "Its store is kept in /var/lib/timeless-acct, and its user and group;"
@@ -42,6 +48,18 @@ if [ ! -x "$binary" ]; then
 fi
 
 install -Dm 0755 "$binary" /usr/local/bin/timeless-acct
+# Its manual, and its completions for each shell, made by the binary.
+mkdir -p "$man"
+/usr/local/bin/timeless-acct manual "$man"
+for shell in bash zsh fish; do
+    case $shell in
+        bash) to=$bash_completion ;;
+        zsh) to=$zsh_completion ;;
+        fish) to=$fish_completion ;;
+    esac
+    mkdir -p "$(dirname "$to")"
+    /usr/local/bin/timeless-acct completions $shell > "$to"
+done
 install -Dm 0644 "$here/timeless-acct.sysusers" /etc/sysusers.d/timeless-acct.conf
 systemd-sysusers /etc/sysusers.d/timeless-acct.conf
 install -Dm 0644 "$here/timeless-acct.service" "$unit"

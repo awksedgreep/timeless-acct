@@ -89,6 +89,12 @@ fn main() -> ExitCode {
         Command::Trees(args) => query::trees(&args),
         #[cfg(feature = "watch")]
         Command::Watch(args) => watch::watch(&args),
+        Command::Completions { shell } => {
+            let mut command = <Cli as clap::CommandFactory>::command();
+            clap_complete::generate(shell, &mut command, "timeless-acct", &mut std::io::stdout());
+            Ok(())
+        }
+        Command::Manual { dir } => manual(&dir),
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,
@@ -364,6 +370,21 @@ fn once(args: OnceArgs) -> Result<()> {
 /// collector, and the check of what it can see, need to see every process;
 /// and a collector told to read a `/proc` or `/sys` of someone's making is
 /// not to read it with privileges.
+/// The manual pages: `timeless-acct.1`, and `timeless-acct-<sub>.1` for
+/// each subcommand that is shown.
+fn manual(dir: &std::path::Path) -> anyhow::Result<()> {
+    use anyhow::Context;
+    std::fs::create_dir_all(dir).with_context(|| format!("{}", dir.display()))?;
+    let command = <Cli as clap::CommandFactory>::command();
+    clap_mangen::generate_to(command, dir).with_context(|| format!("{}", dir.display()))?;
+    // Hidden ones are not for a reader of the manual.
+    let hidden = dir.join("timeless-acct-manual.1");
+    if hidden.exists() {
+        std::fs::remove_file(&hidden)?;
+    }
+    Ok(())
+}
+
 fn gives_up_capabilities(command: &Command) -> bool {
     let elsewhere = |collect: &CollectArgs| {
         collect.proc_root != std::path::Path::new("/proc")
