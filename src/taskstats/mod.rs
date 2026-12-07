@@ -75,6 +75,7 @@ impl Listener {
                 .spawn(move || {
                     let mut buf = vec![0_u8; 128 * 1024];
                     let mut failures: u64 = 0;
+                    let mut rearranged = false;
                     while !stop.load(Ordering::Relaxed) {
                         match socket.receive(&mut buf) {
                             Ok(Received::Data(len)) => {
@@ -82,6 +83,19 @@ impl Listener {
                                 let at = epoch_now();
                                 for bytes in exit_records(&buf[..len], socket.family()) {
                                     let Some(exit) = record::parse(bytes) else {
+                                        if record::version(bytes)
+                                            == Some(record::VERSION_REARRANGED)
+                                        {
+                                            if !rearranged {
+                                                rearranged = true;
+                                                eprintln!(
+                                                    "timeless-acct: this kernel's exit records are taskstats \
+                                                     version 15, whose layout is not read; processes that \
+                                                     end are noticed by their absence"
+                                                );
+                                            }
+                                            lost.fetch_add(1, Ordering::Relaxed);
+                                        }
                                         continue;
                                     };
                                     if !sender.offer(Received1 { at, exit }) {

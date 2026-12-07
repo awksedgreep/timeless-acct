@@ -60,6 +60,17 @@ pub const AGROUP: u8 = 0x20;
 /// The first version that carries the thread group id and `AGROUP`.
 pub const VERSION_WITH_THREAD_GROUP: u16 = 12;
 
+/// The one version that did not grow at the end: it put the delays'
+/// highest and lowest beside their totals, moving what followed, and the
+/// next version moved them to the end again. Its records are not read,
+/// rather than read wrong.
+pub const VERSION_REARRANGED: u16 = 15;
+
+/// The version a record says it is, if it is long enough to say.
+pub fn version(bytes: &[u8]) -> Option<u16> {
+    Some(u16::from_ne_bytes(bytes.get(0..2)?.try_into().ok()?))
+}
+
 /// What the kernel reports when one task (a thread) exits.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct TaskExit {
@@ -145,6 +156,9 @@ pub fn parse(bytes: &[u8]) -> Option<TaskExit> {
         return None;
     }
     let r = Reader(bytes);
+    if r.u16(VERSION) == VERSION_REARRANGED {
+        return None;
+    }
 
     let comm = &bytes[AC_COMM..AC_COMM + COMM_LEN];
     let comm_end = comm.iter().position(|b| *b == 0).unwrap_or(COMM_LEN);
@@ -311,6 +325,17 @@ pub(crate) mod tests {
     fn a_truncated_record_is_rejected() {
         assert!(parse(&encode(&sample(), 688)[..100]).is_none());
         assert!(parse(&[]).is_none());
+    }
+
+    #[test]
+    fn the_version_that_moved_its_fields_is_not_read() {
+        let mut exit = sample();
+        exit.version = VERSION_REARRANGED;
+        let bytes = encode(&exit, 688);
+        assert_eq!(version(&bytes), Some(VERSION_REARRANGED));
+        assert!(parse(&bytes).is_none());
+        exit.version = 16;
+        assert!(parse(&encode(&exit, 688)).is_some());
     }
 
     #[test]
