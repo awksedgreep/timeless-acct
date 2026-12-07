@@ -233,6 +233,9 @@ pub struct EmbeddedSink {
     /// Seconds of samples kept while anything else can give way: what
     /// rewinding reads.
     samples_floor: i64,
+    /// Bytes of the samples' bodies encoded so far. Records and spans are
+    /// stored as rows, and not encoded.
+    encoded_samples: u64,
     _leases: [File; 3],
 }
 
@@ -403,6 +406,7 @@ impl EmbeddedSink {
             dir: options.dir.clone(),
             limit: options.limit,
             samples_floor: SAMPLES_KEPT,
+            encoded_samples: 0,
             _leases: leases,
         })
     }
@@ -747,6 +751,10 @@ impl EmbeddedSink {
 }
 
 impl Sink for EmbeddedSink {
+    fn encoded(&self) -> [Option<u64>; 3] {
+        [Some(self.encoded_samples), None, None]
+    }
+
     fn write(&mut self, host: &str, tick: &Tick) -> Result<()> {
         let Tick {
             metrics,
@@ -765,6 +773,7 @@ impl Sink for EmbeddedSink {
             // Bound as a BLOB: the engine reads TEXT in this column as a
             // command and a BLOB as a body to ingest.
             let body = prometheus_text(host, metrics);
+            self.encoded_samples += body.len() as u64;
             self.metrics
                 .execute(
                     &format!("INSERT INTO {METRICS_TABLE}({METRICS_TABLE}) VALUES (?1)"),
@@ -1412,6 +1421,20 @@ mod tests {
         write_samples(&mut sink, &tick_of(1_753_000_060, 5));
         sink.flush().unwrap();
         assert!(!sink.metrics.is_autocommit() || !sink.gathering);
+    }
+
+    #[test]
+    fn what_the_samples_cost_encoded_is_counted_as_they_are_encoded() {
+        let fixture = Fixture::new("embedded_encoded");
+        let mut sink = EmbeddedSink::open(&options(&fixture)).unwrap();
+        assert_eq!(sink.encoded(), [Some(0), None, None]);
+        let one = tick_of(1_753_000_000, 5);
+        let two = tick_of(1_753_000_010, 7);
+        write_samples(&mut sink, &one);
+        write_samples(&mut sink, &two);
+        let bytes =
+            (prometheus_text("host-a", &one).len() + prometheus_text("host-a", &two).len()) as u64;
+        assert_eq!(sink.encoded(), [Some(bytes), None, None]);
     }
 
     /// The ticks of one flush interval are one transaction, and so one

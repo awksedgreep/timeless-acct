@@ -52,6 +52,14 @@ pub trait Sink {
     fn footprint(&self) -> Option<Footprint> {
         None
     }
+
+    /// The bytes of each plane's bodies (metrics, logs, traces) this sink
+    /// has encoded so far, for each it encodes: what the collector says it
+    /// would cost on the wire is then counted from them, rather than from
+    /// encoding a tick a second time.
+    fn encoded(&self) -> [Option<u64>; 3] {
+        [None; 3]
+    }
 }
 
 /// What a store takes on disk, in bytes, and what it is allowed.

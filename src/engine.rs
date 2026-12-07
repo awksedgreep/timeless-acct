@@ -425,15 +425,25 @@ impl Engine {
                     batch.push("acct_store_limit_bytes", &none, limit as f64);
                 }
             }
-            // What this tick would cost on the wire, whether it goes there
-            // or into a store: the bodies the encoders render. Counted
-            // before these very samples join the batch, so the count is
-            // three lines short of what leaves; against hundreds of
-            // kilobytes a tick, that is dust.
+            // What has cost, or would have, on the wire, whether it went
+            // there or into a store: the bodies the encoders render. Those
+            // the sink encodes, it counts, up to the tick before this one;
+            // the rest are encoded here to be counted, before these very
+            // samples join the batch, three lines short of what leaves.
+            // Against hundreds of kilobytes a tick, both are dust.
             let host = &self.parts.host;
-            self.written[0] += prometheus_text(host, &batch).len() as u64;
-            self.written[1] += ndjson(host, &events).len() as u64;
-            self.written[2] += otlp_json(host, &spans).len() as u64;
+            let encoded = self.parts.sink.encoded();
+            let encode: [&dyn Fn() -> usize; 3] = [
+                &|| prometheus_text(host, &batch).len(),
+                &|| ndjson(host, &events).len(),
+                &|| otlp_json(host, &spans).len(),
+            ];
+            for ((written, encoded), encode) in self.written.iter_mut().zip(encoded).zip(encode) {
+                match encoded {
+                    Some(total) => *written = total,
+                    None => *written += encode() as u64,
+                }
+            }
             for (plane, total) in ["metrics", "logs", "traces"].into_iter().zip(self.written) {
                 batch.push(
                     "acct_written_bytes_total",

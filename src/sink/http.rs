@@ -130,6 +130,8 @@ pub struct HttpSink {
     token: Option<String>,
     queues: [Queue; 3],
     capacity: usize,
+    /// Bytes of each plane's bodies encoded so far.
+    encoded: [u64; 3],
 }
 
 impl HttpSink {
@@ -148,6 +150,7 @@ impl HttpSink {
         let url = |base: &str, path: &str| format!("{}{path}", base.trim_end_matches('/'));
         Self {
             agent,
+            encoded: [0; 3],
             token: options.token,
             queues: [
                 Queue::new(
@@ -253,15 +256,25 @@ impl Sink for HttpSink {
         let capacity = self.capacity;
         let [metrics, logs, traces] = &mut self.queues;
         if !tick.metrics.samples.is_empty() {
-            metrics.push(prometheus_text(host, tick.metrics), capacity);
+            let body = prometheus_text(host, tick.metrics);
+            self.encoded[0] += body.len() as u64;
+            metrics.push(body, capacity);
         }
         if !tick.events.is_empty() {
-            logs.push(ndjson(host, tick.events), capacity);
+            let body = ndjson(host, tick.events);
+            self.encoded[1] += body.len() as u64;
+            logs.push(body, capacity);
         }
         if !tick.spans.is_empty() {
-            traces.push(otlp_json(host, tick.spans), capacity);
+            let body = otlp_json(host, tick.spans);
+            self.encoded[2] += body.len() as u64;
+            traces.push(body, capacity);
         }
         self.drain()
+    }
+
+    fn encoded(&self) -> [Option<u64>; 3] {
+        self.encoded.map(Some)
     }
 
     fn flush(&mut self) -> Result<()> {
