@@ -223,6 +223,11 @@ pub struct EmbeddedSink {
     /// flush, not at each tick, keeps that to one chunk a series a flush
     /// where a commit a tick made one a tick.
     gathering: bool,
+    /// For each database, in `Kind::FILES` order, whether its last
+    /// checkpoint was kept from cutting its log back by a reader: that
+    /// log is not what pruning can make smaller, and is left out of what
+    /// is fitted to the limit until a checkpoint gets through.
+    wal_held: std::cell::Cell<[bool; 3]>,
     dir: PathBuf,
     limit: Option<u64>,
     /// Seconds of samples kept while anything else can give way: what
@@ -394,6 +399,7 @@ impl EmbeddedSink {
             logs,
             traces,
             gathering: false,
+            wal_held: std::cell::Cell::new([false; 3]),
             dir: options.dir.clone(),
             limit: options.limit,
             samples_floor: SAMPLES_KEPT,
@@ -518,7 +524,7 @@ impl EmbeddedSink {
             )?,
         }
         self.vacuum(connection)?;
-        connection.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")?;
+        self.checkpoint(connection)?;
         Ok(())
     }
 
@@ -527,19 +533,49 @@ impl EmbeddedSink {
     /// given back at the next vacuum, and a store that has just pruned is
     /// as small as it is about to be.
     pub fn bytes(&self) -> Result<u64> {
+        self.measure(false)
+    }
+
+    /// What the store takes, less the logs a reader is holding: what
+    /// pruning can make smaller, and so what is fitted to the limit.
+    fn bytes_to_fit(&self) -> Result<u64> {
+        self.measure(true)
+    }
+
+    fn measure(&self, leave_held: bool) -> Result<u64> {
+        let held = self.wal_held.get();
         let mut total = 0;
-        for kind in Kind::FILES {
+        for (slot, kind) in Kind::FILES.into_iter().enumerate() {
             let (connection, _, file) = self.connection(kind);
             let page = |what: &str| -> Result<i64> {
                 Ok(connection.query_row(&format!("PRAGMA {what}"), [], |row| row.get(0))?)
             };
             let used = page("page_count")? - page("freelist_count")?;
             total += (used.max(0) * page("page_size")?) as u64;
+            if leave_held && held[slot] {
+                continue;
+            }
             let mut log = self.dir.join(file).into_os_string();
             log.push("-wal");
             total += fs::metadata(log).map(|m| m.len()).unwrap_or(0);
         }
         Ok(total)
+    }
+
+    /// Cut a database's write-ahead log back, and note whether a reader
+    /// kept it from being.
+    fn checkpoint(&self, connection: &Connection) -> Result<()> {
+        let busy: i64 =
+            connection.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| row.get(0))?;
+        let slot = Kind::FILES
+            .iter()
+            .position(|kind| std::ptr::eq(self.connection(*kind).0, connection));
+        if let Some(slot) = slot {
+            let mut held = self.wal_held.get();
+            held[slot] = busy != 0;
+            self.wal_held.set(held);
+        }
+        Ok(())
     }
 
     /// The first and last moments the store holds of a kind, in epoch
@@ -601,7 +637,7 @@ impl EmbeddedSink {
             // that frees nothing doubles the step rather than giving up.
             let mut step: Option<i64> = None;
             loop {
-                if self.bytes()? <= limit {
+                if self.bytes_to_fit()? <= limit {
                     return Ok((pruned, true));
                 }
                 let Some((first, last)) = self.range(kind)? else {
@@ -614,13 +650,13 @@ impl EmbeddedSink {
                 }
                 // Never into what is kept of it.
                 let cutoff = (first + this).min(last - kept);
-                let before = self.bytes()?;
+                let before = self.bytes_to_fit()?;
                 self.prune(kind, cutoff)?;
                 // A rollup tier is judged by its reach alone: the pass that
                 // applies its window merges chunks too, and that frees
                 // bytes without giving anything up.
                 let moved = self.range(kind)? != Some((first, last));
-                let freed = !matches!(kind, Kind::Rollups(_)) && self.bytes()? < before;
+                let freed = !matches!(kind, Kind::Rollups(_)) && self.bytes_to_fit()? < before;
                 if !moved && !freed {
                     if cutoff >= last - kept {
                         break;
@@ -641,7 +677,7 @@ impl EmbeddedSink {
                 }
             }
         }
-        Ok((pruned, self.bytes()? <= limit))
+        Ok((pruned, self.bytes_to_fit()? <= limit))
     }
 
     /// Commit the samples gathered since the last flush. A commit that
@@ -652,6 +688,11 @@ impl EmbeddedSink {
             return Ok(());
         }
         self.gathering = false;
+        if self.metrics.is_autocommit() {
+            // SQLite rolled it back itself, on a full disk or an I/O
+            // error, and what it gathered went with it.
+            bail!("store samples: what was gathered since the last flush was rolled back");
+        }
         if let Err(error) = self.metrics.execute_batch("COMMIT") {
             let _ = self.metrics.execute_batch("ROLLBACK");
             return Err(error).context("store samples");
@@ -668,11 +709,7 @@ impl EmbeddedSink {
             // All of that went through the write-ahead log, which keeps
             // the size it grew to until it is cut back. A reader in the
             // way leaves it for the next pass.
-            failed.note(
-                connection
-                    .execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")
-                    .map_err(Into::into),
-            );
+            failed.note(self.checkpoint(connection));
         }
         failed.into_result()
     }
@@ -717,7 +754,9 @@ impl Sink for EmbeddedSink {
             spans,
         } = *tick;
         if !metrics.samples.is_empty() {
-            if !self.gathering {
+            // A transaction SQLite rolled back itself is no longer there
+            // to gather in.
+            if !self.gathering || self.metrics.is_autocommit() {
                 self.metrics
                     .execute_batch("BEGIN IMMEDIATE")
                     .context("begin gathering samples")?;
@@ -1303,6 +1342,76 @@ mod tests {
             error.contains("disk is full") && error.contains("1 more"),
             "{error}"
         );
+    }
+
+    fn tick_of(at: i64, series: u32) -> MetricBatch {
+        let mut metrics = MetricBatch::new(at);
+        for n in 0..series {
+            metrics.push(
+                "proc_cpu_pct",
+                &labels(vec![("proc", format!("worker[{n}]"))]),
+                f64::from(n),
+            );
+        }
+        metrics
+    }
+
+    fn write_samples(sink: &mut EmbeddedSink, metrics: &MetricBatch) {
+        sink.write(
+            "host-a",
+            &Tick {
+                metrics,
+                events: &[],
+                spans: &[],
+            },
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn a_log_a_reader_holds_is_not_fitted_to_the_limit() {
+        let fixture = Fixture::new("embedded_wal_held");
+        let options = options(&fixture);
+        let mut sink = EmbeddedSink::open(&options).unwrap();
+        sink.metrics
+            .busy_timeout(std::time::Duration::from_millis(50))
+            .unwrap();
+        write_samples(&mut sink, &tick_of(1_753_000_000, 200));
+        sink.flush().unwrap();
+
+        // A reader in the middle of a read, as watch is.
+        let reader = Connection::open(options.dir.join(METRICS_DB)).unwrap();
+        reader.execute_batch("BEGIN").unwrap();
+        let _: i64 = reader
+            .query_row("SELECT count(*) FROM sqlite_schema", [], |row| row.get(0))
+            .unwrap();
+        write_samples(&mut sink, &tick_of(1_753_000_060, 200));
+        sink.flush().unwrap();
+
+        sink.checkpoint(&sink.metrics).unwrap();
+        assert_eq!(sink.wal_held.get(), [true, false, false]);
+        assert!(sink.bytes_to_fit().unwrap() < sink.bytes().unwrap());
+
+        // The reader done, the log is cut back and counted again.
+        reader.execute_batch("COMMIT").unwrap();
+        sink.checkpoint(&sink.metrics).unwrap();
+        assert_eq!(sink.wal_held.get(), [false; 3]);
+        assert_eq!(sink.bytes_to_fit().unwrap(), sink.bytes().unwrap());
+    }
+
+    #[test]
+    fn samples_rolled_back_by_sqlite_are_said_to_be_and_gathering_starts_again() {
+        let fixture = Fixture::new("embedded_rolled_back");
+        let mut sink = EmbeddedSink::open(&options(&fixture)).unwrap();
+        write_samples(&mut sink, &tick_of(1_753_000_000, 5));
+        // As SQLite does by itself on a full disk.
+        sink.metrics.execute_batch("ROLLBACK").unwrap();
+        let error = format!("{:#}", sink.flush().unwrap_err());
+        assert!(error.contains("rolled back"), "{error}");
+        // The next tick gathers in a transaction of its own, and is kept.
+        write_samples(&mut sink, &tick_of(1_753_000_060, 5));
+        sink.flush().unwrap();
+        assert!(!sink.metrics.is_autocommit() || !sink.gathering);
     }
 
     /// The ticks of one flush interval are one transaction, and so one
