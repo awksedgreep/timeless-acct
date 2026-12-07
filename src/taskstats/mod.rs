@@ -42,10 +42,34 @@ pub fn epoch_now() -> f64 {
         .map_or(0.0, |d| d.as_secs_f64())
 }
 
-/// A task's exit and when it was received, in epoch seconds.
+/// A task's exit and when it was received: in epoch seconds, and on the
+/// clock that counts from boot with suspends in it, as process start
+/// times are; and for how long the machine had been suspended, in all,
+/// by then.
 pub struct Received1 {
     pub at: f64,
+    pub boottime: f64,
+    pub suspended: f64,
     pub exit: TaskExit,
+}
+
+fn clock(id: libc::clockid_t) -> f64 {
+    let mut now = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // SAFETY: a valid clock id and somewhere to put the time.
+    unsafe { libc::clock_gettime(id, &mut now) };
+    now.tv_sec as f64 + now.tv_nsec as f64 / 1e9
+}
+
+/// Seconds since boot, suspends included, and the seconds of suspend in
+/// that. The kernel times a life on the clock without suspends; a
+/// process's start is on the clock with them.
+pub fn boot_clocks() -> (f64, f64) {
+    let monotonic = clock(libc::CLOCK_MONOTONIC);
+    let boottime = clock(libc::CLOCK_BOOTTIME);
+    (boottime, (boottime - monotonic).max(0.0))
 }
 
 pub struct Listener {
@@ -81,6 +105,7 @@ impl Listener {
                             Ok(Received::Data(len)) => {
                                 failures = 0;
                                 let at = epoch_now();
+                                let (boottime, suspended) = boot_clocks();
                                 for bytes in exit_records(&buf[..len], socket.family()) {
                                     let Some(exit) = record::parse(bytes) else {
                                         if record::version(bytes)
@@ -98,7 +123,12 @@ impl Listener {
                                         }
                                         continue;
                                     };
-                                    if !sender.offer(Received1 { at, exit }) {
+                                    if !sender.offer(Received1 {
+                                        at,
+                                        boottime,
+                                        suspended,
+                                        exit,
+                                    }) {
                                         lost.fetch_add(1, Ordering::Relaxed);
                                     }
                                 }

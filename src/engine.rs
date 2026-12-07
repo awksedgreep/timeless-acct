@@ -477,11 +477,53 @@ impl Engine {
         };
         let mut exits = Vec::new();
         for received in listener.drain() {
-            if let Some(exit) = self.aggregator.push(&received.exit, received.at) {
+            if let Some(mut exit) = self.aggregator.push(&received.exit, received.at) {
+                // Its start on the clock its sweep would have read it on,
+                // from boot: not now less how long it lived, which is on
+                // the wall clock, and moves when that is set.
+                exit.start_epoch =
+                    self.parts.clock.boot_epoch + received.boottime - exit.elapsed_seconds;
+                self.same_start(&mut exit, received.suspended);
                 exits.push(exit);
             }
         }
         exits
+    }
+
+    /// A process that lived through a suspend is that much younger by its
+    /// exit record than it was seen to be, since the kernel times a life
+    /// without the time suspended in it: no more than all the time the
+    /// machine has been suspended. Where one is known to have started
+    /// that long before its record says, it is that one, and its start is
+    /// the one it was seen with.
+    fn same_start(&self, exit: &mut ProcessExit, suspended: f64) {
+        if suspended <= START_TOLERANCE {
+            return;
+        }
+        let within = |start: f64| {
+            let younger = exit.start_epoch - start;
+            (-START_TOLERANCE..=suspended + START_TOLERANCE).contains(&younger)
+        };
+        let tracked = self
+            .parts
+            .processes
+            .as_ref()
+            .and_then(|collector| collector.find(exit.pid, exit.start_epoch, f64::INFINITY))
+            .map(|tracked| tracked.start_epoch);
+        let waiting = self
+            .unexplained
+            .iter()
+            .filter(|tracked| tracked.pid == exit.pid)
+            .map(|tracked| tracked.start_epoch);
+        let described = self.described.get(&exit.pid).map(|exec| exec.start_epoch);
+        if let Some(start) = tracked
+            .into_iter()
+            .chain(waiting)
+            .chain(described)
+            .find(|start| within(*start))
+        {
+            exit.start_epoch = start;
+        }
     }
 
     /// Give a process its place in a trace, if traces are kept.
@@ -996,6 +1038,34 @@ mod tests {
         let parent = engine.identity_of(900, BOOT + 60.0).unwrap();
         assert_eq!(child.parent_span_id, Some(parent.span_id));
         assert_eq!(child.trace_id, parent.trace_id);
+    }
+
+    #[test]
+    fn a_process_that_lived_through_a_suspend_is_the_one_seen_alive() {
+        let fixture = Fixture::new("engine_suspend");
+        alive(&fixture, 50, "firefox", "/user.slice/app.slice");
+        let engine = engine(&fixture, true);
+        // Seen at a start of one second after boot; by its record, an
+        // hour younger, for the hour it slept through.
+        let seen = BOOT + 1.0;
+        let record = |start| ProcessExit {
+            pid: 50,
+            start_epoch: start,
+            ..ProcessExit::default()
+        };
+
+        let mut exit = record(seen + 3600.0);
+        engine.same_start(&mut exit, 8.0 * 3600.0);
+        assert_eq!(exit.start_epoch, seen);
+
+        // Not if the machine has not been suspended that long, and not if
+        // the record says it is older than what was seen.
+        let mut exit = record(seen + 3600.0);
+        engine.same_start(&mut exit, 600.0);
+        assert_eq!(exit.start_epoch, seen + 3600.0);
+        let mut exit = record(seen - 60.0);
+        engine.same_start(&mut exit, 8.0 * 3600.0);
+        assert_eq!(exit.start_epoch, seen - 60.0);
     }
 
     #[test]
