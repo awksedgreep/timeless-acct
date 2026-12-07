@@ -241,6 +241,7 @@ impl Store {
             start: (at - within).floor() as i64,
             // Ceil, as `top` does: the same moment reads the same.
             stop: at.ceil() as i64,
+            error: None,
         }
     }
 
@@ -907,6 +908,9 @@ pub struct At<'a> {
     store: &'a Store,
     start: i64,
     stop: i64,
+    /// The first read that failed: a moment read with it is not empty
+    /// because nothing was recorded.
+    pub error: Option<String>,
 }
 
 impl Source for At<'_> {
@@ -935,8 +939,12 @@ impl Source for At<'_> {
             }
             Ok(series)
         };
-        // A metric the store has never held is a metric with no series.
-        read().unwrap_or_default()
+        // A metric the store has never held is a metric with no series,
+        // and no error; one that cannot be read is said to be.
+        read().unwrap_or_else(|error| {
+            self.error.get_or_insert_with(|| format!("{error:#}"));
+            Series::new()
+        })
     }
 }
 

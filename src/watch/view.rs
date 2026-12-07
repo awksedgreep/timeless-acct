@@ -228,6 +228,9 @@ fn draw_header(frame: &mut Frame, area: Rect, state: &State, snapshot: &Snapshot
                 "No samples are kept from then: what ended, and what ran, are in views 3 and 4."
                     .to_string()
             }
+            _ if detail.error.is_some() => {
+                "This moment could not be read: what was wrong is below.".to_string()
+            }
             _ => "Nothing was recorded at this moment: the collector was not running.".to_string(),
         };
         frame.render_widget(Paragraph::new(Span::styled(why, WARN)), inner);
@@ -1098,6 +1101,16 @@ mod tests {
         state.at = Some(1_752_500_000.0);
         let text = screen(&mut state, &empty, &detail());
         assert!(text.contains("the collector was not running"), "{text}");
+
+        // A store that could not be read is not a collector that was not
+        // running.
+        let failed = Detail {
+            error: Some("the store could not be read: disk I/O error".into()),
+            ..detail()
+        };
+        let text = screen(&mut state, &empty, &failed);
+        assert!(!text.contains("not running"), "{text}");
+        assert!(text.contains("disk I/O error"), "{text}");
 
         // Kept longer than samples: what ended then is still there.
         let older = Detail {

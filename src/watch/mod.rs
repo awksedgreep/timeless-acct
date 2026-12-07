@@ -12,10 +12,12 @@ mod view;
 
 use std::collections::HashSet;
 use std::io::{self, IsTerminal};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::{bail, Context, Result};
-use crossterm::event::{self, Event, KeyEventKind};
+use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
 use crossterm::execute;
 use crossterm::terminal::{
     disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen,
@@ -220,11 +222,20 @@ impl Watch {
         if self.store_moved() || !self.state.is_live() {
             self.pace();
         }
+        let mut error = None;
         self.snapshot = match self.state.at {
             None => self.live.read(),
-            Some(at) => Snapshot::read(at, &mut self.store.at(at, self.within)),
+            Some(at) => {
+                let mut source = self.store.at(at, self.within);
+                let snapshot = Snapshot::read(at, &mut source);
+                error = source.error;
+                snapshot
+            }
         };
         self.read_detail();
+        if let Some(error) = error {
+            self.detail.error = Some(format!("the store could not be read: {error}"));
+        }
     }
 
     /// Keep the store's pace. A step in time is from one of its samples to
@@ -762,6 +773,27 @@ impl Watch {
 /// Put the terminal back as it was, whatever happens.
 struct Restore;
 
+/// Take the terminal: keys as they are pressed, on a screen of its own.
+fn take_terminal() -> Result<()> {
+    enable_raw_mode().context("take the terminal")?;
+    execute!(io::stdout(), EnterAlternateScreen)?;
+    Ok(())
+}
+
+/// Ctrl-Z, which raw mode turns into a key: give the terminal back, stop
+/// as the shell expects, and take it again when continued.
+fn suspend(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>) -> Result<()> {
+    drop(Restore);
+    // SAFETY: raise has no preconditions; SIGTSTP's default action stops
+    // the process, and the call returns when it is continued.
+    unsafe {
+        libc::raise(libc::SIGTSTP);
+    }
+    take_terminal()?;
+    terminal.clear()?;
+    Ok(())
+}
+
 impl Drop for Restore {
     fn drop(&mut self) {
         let _ = disable_raw_mode();
@@ -781,9 +813,19 @@ pub fn watch(args: &WatchArgs) -> Result<()> {
         bail!("not a terminal: `watch --print` draws the screen once, as text");
     }
 
-    enable_raw_mode().context("take the terminal")?;
+    // Told to stop, or its terminal gone: the loop ends, and the terminal
+    // is put back as it was, not left in raw mode.
+    let stop = Arc::new(AtomicBool::new(false));
+    for signal in [
+        signal_hook::consts::SIGTERM,
+        signal_hook::consts::SIGHUP,
+        signal_hook::consts::SIGINT,
+    ] {
+        signal_hook::flag::register(signal, Arc::clone(&stop)).context("install signal handler")?;
+    }
+
     let _restore = Restore;
-    execute!(io::stdout(), EnterAlternateScreen)?;
+    take_terminal()?;
     let hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |panic| {
         drop(Restore);
@@ -798,7 +840,7 @@ pub fn watch(args: &WatchArgs) -> Result<()> {
     watch.read_moment();
     let mut read_at = Instant::now();
 
-    while !watch.state.quit {
+    while !watch.state.quit && !stop.load(Ordering::Relaxed) {
         watch.width = usize::from(terminal.size()?.width)
             .saturating_sub(40)
             .max(40);
@@ -825,6 +867,15 @@ pub fn watch(args: &WatchArgs) -> Result<()> {
             while event::poll(Duration::ZERO)? {
                 if let Event::Key(key) = event::read()? {
                     if key.kind == KeyEventKind::Release {
+                        continue;
+                    }
+                    if key.code == KeyCode::Char('z')
+                        && key.modifiers.contains(KeyModifiers::CONTROL)
+                    {
+                        suspend(&mut terminal)?;
+                        if changed == Changed::Nothing {
+                            changed = Changed::View;
+                        }
                         continue;
                     }
                     match watch.state.key(key, epoch_now(), watch.detail.range) {
