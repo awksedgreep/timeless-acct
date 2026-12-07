@@ -66,11 +66,15 @@ impl<T> Receiver<T> {
         let taken: Vec<T> = self.items.try_iter().collect();
         // The sender counts before sending, so the count may briefly exceed
         // what is in the channel; it must never go below none.
-        let _ = self
-            .waiting
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |waiting| {
-                Some(waiting.saturating_sub(taken.len()))
-            });
+        let mut waiting = self.waiting.load(Ordering::Relaxed);
+        while let Err(now) = self.waiting.compare_exchange_weak(
+            waiting,
+            waiting.saturating_sub(taken.len()),
+            Ordering::Relaxed,
+            Ordering::Relaxed,
+        ) {
+            waiting = now;
+        }
         taken
     }
 }

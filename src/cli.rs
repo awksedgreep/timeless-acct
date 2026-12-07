@@ -491,6 +491,7 @@ pub enum SummaryBy {
 
 /// A size on disk, as it is written on the command line: `2G`, `500M`,
 /// `1.5G`, in binary units; `0`, `none`, or `off` for none at all.
+#[cfg(feature = "embedded")]
 pub fn parse_size(text: &str) -> anyhow::Result<Option<u64>> {
     let text = text.trim();
     if matches!(text, "0" | "none" | "off") {
@@ -521,7 +522,7 @@ pub fn parse_size(text: &str) -> anyhow::Result<Option<u64>> {
     Ok(Some(bytes as u64))
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "embedded"))]
 mod size_tests {
     use super::parse_size;
 

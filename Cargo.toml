@@ -2,6 +2,8 @@
 name = "timeless-acct"
 version = "0.3.0"
 edition = "2021"
+# The oldest the locked dependencies build with; CI builds with it.
+rust-version = "1.88"
 license = "MIT"
 description = "Linux system and process accounting history in timeless-libsql: sar-style system stats, per-process series, and an exit record for every process — with rewind."
 repository = "https://github.com/awksedgreep/timeless-acct"
@@ -25,9 +27,11 @@ signal-hook = "0.3"
 # same rusqlite 0.40 package as timeless-ext, whose registration call takes
 # this crate's Connection type.
 rusqlite = { version = "0.40.1", features = ["bundled"], optional = true }
-# Tracks timeless-libsql main; Cargo.lock records the resolved commit and
-# `cargo update -p timeless-ext` moves it.
-timeless-ext = { git = "https://github.com/awksedgreep/timeless-libsql", default-features = false, features = ["embedded"], optional = true }
+# Pinned: the engine's main may write a store no release reads, and
+# `cargo install --git` without --locked would take whatever main is that
+# day. This is timeless-libsql 0.15.0; moving it is a change of the store's
+# format, and goes in the changelog.
+timeless-ext = { git = "https://github.com/awksedgreep/timeless-libsql", rev = "efadcc867348024d130ad94a78e00b890da2139a", default-features = false, features = ["embedded"], optional = true }
 ratatui = { version = "0.29", optional = true }
 crossterm = { version = "0.28", optional = true }
 # Blocking by design: a collector on a fixed tick has no use for a runtime.

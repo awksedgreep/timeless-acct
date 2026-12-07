@@ -97,6 +97,10 @@ cargo build --release
 sudo dist/install.sh
 ```
 
+Building takes Rust 1.88 or later and a C compiler (SQLite is built in),
+and fetches the storage engine, timeless-libsql, from GitHub at the
+commit `Cargo.toml` pins. It runs on Linux only.
+
 That installs the collector as a service and starts it recording. Log out
 and in again once, so that you may read what it records, and then:
 
