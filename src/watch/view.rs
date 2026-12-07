@@ -598,7 +598,7 @@ fn draw_jobs(frame: &mut Frame, area: Rect, state: &mut State, detail: &Detail) 
     let jobs: Vec<&Job> = detail
         .jobs
         .iter()
-        .filter(|job| state.wants(&[&job.said]))
+        .filter(|job| state.wants(&job.looked_in()))
         .collect();
     state.clamp(jobs.len());
     let [list, tree] =
@@ -1399,6 +1399,34 @@ mod tests {
             .lines()
             .find(|l| l.contains("cargo build") && l.contains("1m35s…"));
         assert!(job.is_some(), "{text}");
+    }
+
+    #[test]
+    fn an_ended_job_stays_while_a_filter_is_typed() {
+        let mut state = State::new(None, 10.0);
+        state.tab = Tab::Jobs;
+        state.typing = true;
+        state.filter = "carg".into();
+        let mut detail = detail();
+        detail.jobs = vec![
+            Job {
+                started: 1_753_000_100.0,
+                duration: 95.0,
+                processes: 3,
+                command: "cargo build".into(),
+                ..Job::default()
+            },
+            Job {
+                started: 1_753_000_200.0,
+                duration: 5.0,
+                processes: 2,
+                command: "make".into(),
+                ..Job::default()
+            },
+        ];
+        let text = screen(&mut state, &snapshot(), &detail);
+        assert!(text.contains("cargo build"), "{text}");
+        assert!(!text.contains("make"), "{text}");
     }
 
     #[test]

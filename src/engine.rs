@@ -414,6 +414,11 @@ impl Engine {
             if let Some(every) = self.parts.schedule.processes {
                 batch.push("acct_process_interval_seconds", &none, every.as_secs_f64());
             }
+            // And what a job is, so that a reader draws the running ones as
+            // the store will keep them.
+            if let Some(lineage) = &self.parts.lineage {
+                batch.push("acct_trace_max_age_seconds", &none, lineage.max_age());
+            }
             if let Some(footprint) = self.parts.sink.footprint() {
                 batch.push("acct_store_bytes", &none, footprint.bytes as f64);
                 if let Some(limit) = footprint.limit {

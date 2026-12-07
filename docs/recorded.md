@@ -140,8 +140,10 @@ of their own, by command name (`comm`) and by user (`user`).
 `acct_exits`, `acct_exits_lost`, `acct_execs`, `acct_execs_missed`,
 `acct_execs_lost`, `acct_interval_seconds`,
 `acct_process_interval_seconds`,
-`acct_written_bytes_total{plane="metrics"|"logs"|"traces"}`; and with a
-store of its own, `acct_store_bytes` and `acct_store_limit_bytes`.
+`acct_written_bytes_total{plane="metrics"|"logs"|"traces"}`; with traces,
+`acct_trace_max_age_seconds`, its `--trace-max-age`, which `watch` takes
+to draw the running jobs as the store keeps them; and with a store of its
+own, `acct_store_bytes` and `acct_store_limit_bytes`.
 
 `rate(acct_written_bytes_total[1h])` against `rate(acct_store_bytes[1h])`
 is what the same data costs on the wire against what it costs kept.

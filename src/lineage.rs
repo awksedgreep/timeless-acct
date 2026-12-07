@@ -106,6 +106,12 @@ fn trace_id(seed: u64, kind: u8, number: u32, start_epoch: f64) -> TraceId {
 impl Lineage {
     /// `boot_id` tells this boot's pids from the last boot's, and this
     /// host's from another's: it is whatever names the two.
+    /// How long after a group began a process may start and still be of
+    /// its job.
+    pub fn max_age(&self) -> f64 {
+        self.max_age
+    }
+
     pub fn new(boot_id: &str, max_age: f64) -> Self {
         let seed = boot_id
             .bytes()

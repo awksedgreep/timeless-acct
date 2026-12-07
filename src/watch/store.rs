@@ -71,12 +71,25 @@ pub struct Job {
     pub tree: Vec<String>,
     /// Everything in it that can be looked for: what each of its
     /// processes ran, as whom, and where. Built when something is looked
-    /// for; empty otherwise, which matches everything.
+    /// for; empty until then.
     pub said: String,
     /// It has not ended: its figures are so far.
     pub running: bool,
     /// The trace it is, for loading its tree.
     pub trace: Vec<u8>,
+}
+
+impl Job {
+    /// What a filter is matched against: all it said, once that is read;
+    /// until then, as while a filter is still being typed, what it ran
+    /// first and where.
+    pub fn looked_in(&self) -> Vec<&str> {
+        if self.said.is_empty() {
+            vec![&self.command, &self.unit]
+        } else {
+            vec![&self.said]
+        }
+    }
 }
 
 /// A process that ended badly.

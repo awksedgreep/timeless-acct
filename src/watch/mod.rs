@@ -38,7 +38,7 @@ use crate::procfs::ProcRoot;
 use crate::sink::embedded::release_freed_memory;
 use crate::taskstats::epoch_now;
 
-use data::{Sampled, Snapshot};
+use data::{Sampled, Snapshot, Source};
 use state::{Changed, State, Tab};
 use store::{Reach, Store, SPACING};
 use view::{draw, history_of, Detail};
@@ -52,7 +52,7 @@ const HISTORY: f64 = 600.0;
 const RECENT: f64 = 900.0;
 const ROWS: usize = 200;
 /// How long a job may have been running and still be one: the store's
-/// rule for what is one trace.
+/// rule for what is one trace, unless its collector says another.
 const JOB: f64 = 3600.0;
 /// How long the first of a reading of the records may take before the
 /// screen is drawn with what it found.
@@ -101,9 +101,10 @@ impl Live {
         })
     }
 
-    /// The jobs that are running, as of the last reading.
-    fn jobs(&self, width: usize) -> Vec<store::Job> {
-        running::running(self.processes.all(), epoch_now(), JOB, width)
+    /// The jobs that are running, as of the last reading: of processes
+    /// that began within `max_age` of their group.
+    fn jobs(&self, max_age: f64, width: usize) -> Vec<store::Job> {
+        running::running(self.processes.all(), epoch_now(), max_age, width)
     }
 
     /// A reading. The first has nothing to take a difference against, and
@@ -146,6 +147,8 @@ struct Watch {
     shown_live: bool,
     /// How often the live view is read.
     refresh: Duration,
+    /// How long a job may run, as the collector writing the store has it.
+    job_age: f64,
     /// Where the store was when it was last read: what was read of it is
     /// read again only when it has moved.
     seen: Option<[i64; 3]>,
@@ -208,6 +211,7 @@ impl Watch {
             timeline_read: None,
             shown_live: false,
             refresh: Duration::from_secs(args.refresh),
+            job_age: JOB,
             seen: None,
             history_read: None,
             hunt: None,
@@ -228,6 +232,17 @@ impl Watch {
         self.seen = Some(version);
         let reached = self.store.range();
         self.detail.range = reached.map(store::Reached::bounds);
+        if let Some(last) = reached.map(|r| r.last) {
+            // As the collector last said; a store from before it said is
+            // the default's.
+            let said = self
+                .store
+                .at(last, 3600.0)
+                .series("acct_trace_max_age_seconds");
+            if let Some((_, age)) = said.first().filter(|(_, age)| *age > 0.0) {
+                self.job_age = *age;
+            }
+        }
         self.detail.samples_from = reached.map(|r| r.samples_from);
         self.timeline_read = None;
         self.history_read = None;
@@ -385,7 +400,7 @@ impl Watch {
                         // looked at. At any other moment, what was running
                         // then has ended since, or is among these still.
                         let mut jobs = if self.state.is_live() {
-                            self.live.jobs(self.width)
+                            self.live.jobs(self.job_age, self.width)
                         } else {
                             Vec::new()
                         };
@@ -394,7 +409,7 @@ impl Watch {
                         // read for it alone, and not for two hundred rows.
                         let rows: Vec<&store::Job> = jobs
                             .iter()
-                            .filter(|job| self.state.wants(&[&job.said]))
+                            .filter(|job| self.state.wants(&job.looked_in()))
                             .collect();
                         self.state.select_anchor(rows.iter().map(|job| job.started));
                         self.state.clamp(rows.len());
@@ -695,7 +710,7 @@ impl Watch {
                     .detail
                     .jobs
                     .iter()
-                    .filter(|job| self.state.wants(&[&job.said]))
+                    .filter(|job| self.state.wants(&job.looked_in()))
                     .count();
                 self.state.clamp(rows);
             }
@@ -717,7 +732,7 @@ impl Watch {
                 .detail
                 .jobs
                 .iter()
-                .filter(|job| self.state.wants(&[&job.said]))
+                .filter(|job| self.state.wants(&job.looked_in()))
                 .nth(selected)
                 .map(|job| job.started),
             Tab::Units | Tab::Processes => None,
