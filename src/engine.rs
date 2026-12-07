@@ -242,8 +242,22 @@ impl Engine {
             if !due.is_finite() {
                 break;
             }
-            if !sleep_until(due, stop) {
-                break;
+            // Never further off than the longest interval: a clock stepped
+            // back would otherwise be waited out, nothing sampled meanwhile.
+            let longest = [every_system, every_sweep]
+                .into_iter()
+                .flatten()
+                .map(|i| i.as_secs_f64().max(1.0))
+                .fold(1.0, f64::max);
+            match sleep_until(due, longest + 1.0, stop) {
+                Slept::Stopped => break,
+                Slept::Due => {}
+                Slept::Stepped => {
+                    let now = epoch_now();
+                    system_due = every_system.map(|i| next_tick(now, i));
+                    processes_due = every_sweep.map(|i| next_tick(now, i));
+                    continue;
+                }
             }
 
             let wall = epoch_now();
@@ -829,14 +843,29 @@ impl Engine {
 
 /// Sleep until the wall clock reads `due`, waking to look at `stop`.
 /// Returns false if stopped.
-fn sleep_until(due: f64, stop: &Arc<AtomicBool>) -> bool {
+/// How a wait for the next tick ended.
+#[derive(Debug, PartialEq)]
+enum Slept {
+    Due,
+    Stopped,
+    /// The clock was stepped back: the tick is further off than any is.
+    Stepped,
+}
+
+/// Wait until `due` by the wall clock, which is what ticks are aligned to,
+/// unless told to stop, or the clock is stepped back so that `due` is more
+/// than `farthest` seconds away.
+fn sleep_until(due: f64, farthest: f64, stop: &Arc<AtomicBool>) -> Slept {
     loop {
         if stop.load(Ordering::Relaxed) {
-            return false;
+            return Slept::Stopped;
         }
         let remaining = due - epoch_now();
         if remaining <= 0.0 {
-            return true;
+            return Slept::Due;
+        }
+        if remaining > farthest {
+            return Slept::Stepped;
         }
         thread::sleep(Duration::from_secs_f64(remaining.min(0.2)));
     }
@@ -845,6 +874,21 @@ fn sleep_until(due: f64, stop: &Arc<AtomicBool>) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_tick_further_off_than_any_is_a_clock_stepped_back() {
+        let stop = Arc::new(AtomicBool::new(false));
+        // An hour away, with ten seconds the most a tick can be.
+        let started = Instant::now();
+        assert_eq!(
+            sleep_until(epoch_now() + 3600.0, 11.0, &stop),
+            Slept::Stepped
+        );
+        assert!(started.elapsed() < Duration::from_secs(1));
+        assert_eq!(sleep_until(epoch_now() + 0.05, 11.0, &stop), Slept::Due);
+        stop.store(true, Ordering::Relaxed);
+        assert_eq!(sleep_until(epoch_now() + 5.0, 11.0, &stop), Slept::Stopped);
+    }
     use crate::collect::process::{ProcessOptions, Units};
     use crate::sink::stdout::StdoutSink;
     use crate::testutil::Fixture;

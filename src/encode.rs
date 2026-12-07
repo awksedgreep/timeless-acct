@@ -46,7 +46,9 @@ fn push_escaped(out: &mut String, value: &str) {
             '\\' => out.push_str("\\\\"),
             '"' => out.push_str("\\\""),
             '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
+            // Not \r: the format has no such escape, and it would be stored
+            // as the two characters, where the exit record has the one. A
+            // carriage return is allowed as it is in a quoted value.
             _ => out.push(ch),
         }
     }
@@ -167,6 +169,14 @@ pub fn otlp_json(host: &str, spans: &[Span]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_label_value_is_escaped_as_the_format_has_it() {
+        let mut out = String::new();
+        push_escaped(&mut out, "a\\b\"c\nd\re");
+        // A carriage return stays one: the format has no escape for it.
+        assert_eq!(out, "a\\\\b\\\"c\\nd\re");
+    }
     use crate::model::{labels, no_labels, Level, Sample};
 
     #[test]
