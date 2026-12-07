@@ -247,9 +247,14 @@ ones.
 windows say. At each maintenance pass the collector measures the three
 databases and their logs, less the pages SQLite has freed, and while they
 are over the limit it prunes the oldest of the least valuable kind:
-samples first, then spans, then rollups finest first, then records. The
-last hour of anything is never pruned; if the store is still over the
-limit with only that, the collector says so and goes on. Pruning is
+samples down to their last day first, then spans, then rollups finest
+first, then records, each down to its last hour, and only then samples
+again, down to the hours the coarsest rollup is not yet made from (two,
+with the default ladder). So a store over its limit can still be rewound
+a day before it gives up its records. If it is over the limit with only
+that, the collector says so and goes on. A filesystem with less than
+128 MiB left counts as over the limit too, so that the store gives up
+its oldest rather than fail to write its newest. Pruning is
 chunk-granular, so it lands a little under the limit, and the store can
 be over it by an hour's writes between passes. What was pruned is in the
 log, one line a kind, and the store's size and limit are among the

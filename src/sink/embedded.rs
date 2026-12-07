@@ -187,6 +187,23 @@ pub fn open(path: &Path, mode: u32) -> Result<Connection> {
 /// several times the size the collector otherwise runs in. glibc keeps
 /// what is freed for the next allocation of that size, which may be an
 /// hour away, or never come.
+/// Bytes an unprivileged writer may still take on the filesystem `dir` is
+/// on, if that can be asked.
+fn free_bytes(dir: &Path) -> Option<u64> {
+    use std::os::unix::ffi::OsStrExt;
+    let path = std::ffi::CString::new(dir.as_os_str().as_bytes()).ok()?;
+    let mut stat = std::mem::MaybeUninit::<libc::statvfs>::uninit();
+    // SAFETY: a NUL-terminated path, and room for the answer.
+    if unsafe { libc::statvfs(path.as_ptr(), stat.as_mut_ptr()) } != 0 {
+        return None;
+    }
+    // SAFETY: statvfs succeeded, and filled it.
+    let stat = unsafe { stat.assume_init() };
+    // Their widths are the platform's: 64 bits here, not everywhere.
+    #[allow(clippy::useless_conversion)]
+    Some(u64::from(stat.f_bavail) * u64::from(stat.f_frsize))
+}
+
 pub(crate) fn release_freed_memory() {
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
     // SAFETY: malloc_trim takes no pointer and leaves every allocation
@@ -208,6 +225,9 @@ pub struct EmbeddedSink {
     gathering: bool,
     dir: PathBuf,
     limit: Option<u64>,
+    /// Seconds of samples kept while anything else can give way: what
+    /// rewinding reads.
+    samples_floor: i64,
     _leases: [File; 3],
 }
 
@@ -252,6 +272,30 @@ impl Kind {
     }
 }
 
+/// The errors of steps that are each taken whatever became of the others:
+/// the first is what is said, and how many more there were.
+#[derive(Default)]
+struct Failures(Vec<anyhow::Error>);
+
+impl Failures {
+    fn note<T>(&mut self, result: Result<T>) {
+        if let Err(error) = result {
+            self.0.push(error);
+        }
+    }
+
+    fn into_result(self) -> Result<()> {
+        let mut errors = self.0.into_iter();
+        match errors.next() {
+            None => Ok(()),
+            Some(first) => match errors.len() {
+                0 => Err(first),
+                more => Err(first.context(format!("and {more} more step(s) failed"))),
+            },
+        }
+    }
+}
+
 /// What the store gave up to fit its limit: a kind, and the moment
 /// before which it is gone, in epoch seconds.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -263,6 +307,16 @@ pub struct Pruned {
 /// The last hour of anything is never pruned: a limit under an hour of
 /// data is a misconfiguration, not a policy.
 const KEPT_WHATEVER: i64 = 3600;
+
+/// A day of samples is kept while spans, rollups, and records can give
+/// way: the samples are what a moment is rewound to, and a store that
+/// can be rewound only an hour has lost what it is for.
+const SAMPLES_KEPT: i64 = 86_400;
+
+/// Bytes the filesystem the store is on keeps free: below this the store
+/// is over its limit, whatever the limit, so that it gives up its oldest
+/// rather than fail to write its newest.
+const FREE_KEPT: u64 = 128 << 20;
 
 impl EmbeddedSink {
     pub fn open(options: &EmbeddedOptions) -> Result<Self> {
@@ -338,6 +392,7 @@ impl EmbeddedSink {
             gathering: false,
             dir: options.dir.clone(),
             limit: options.limit,
+            samples_floor: SAMPLES_KEPT,
             _leases: leases,
         })
     }
@@ -376,12 +431,49 @@ impl EmbeddedSink {
         Ok(tiers)
     }
 
-    /// What the store holds, in the order it is given up.
-    fn by_value(&self) -> Result<Vec<Kind>> {
-        let mut kinds = vec![Kind::Samples, Kind::Spans];
-        kinds.extend(self.ladder()?.into_iter().map(|(r, _)| Kind::Rollups(r)));
-        kinds.push(Kind::Records);
+    /// What the store holds, in the order it is given up, each with the
+    /// seconds of it that are kept at that step: samples down to a day
+    /// first, then spans, rollups finest first, and records, each down to
+    /// its last hour; then samples again, down to what the rollups have
+    /// not yet been made from. A sample is only given up once every tier
+    /// holds it: the engine makes a bucket from what raw samples there
+    /// are when the bucket is done, and makes it once.
+    fn by_value(&self) -> Result<Vec<(Kind, i64)>> {
+        let ladder = self.ladder()?;
+        // A tier makes a bucket a bucket after it ends, so the samples of
+        // the two newest buckets of the coarsest are not yet all in it.
+        let unrolled = ladder
+            .iter()
+            .map(|(resolution, _)| 2 * resolution)
+            .max()
+            .unwrap_or(0)
+            .max(KEPT_WHATEVER);
+        let mut kinds = vec![
+            (Kind::Samples, self.samples_floor.max(unrolled)),
+            (Kind::Spans, KEPT_WHATEVER),
+        ];
+        kinds.extend(
+            ladder
+                .into_iter()
+                .map(|(r, _)| (Kind::Rollups(r), KEPT_WHATEVER)),
+        );
+        kinds.push((Kind::Records, KEPT_WHATEVER));
+        kinds.push((Kind::Samples, unrolled));
         Ok(kinds)
+    }
+
+    /// The limit to fit, in bytes: the one given, or less where the
+    /// filesystem has less than `FREE_KEPT` left beside the store.
+    fn target(&self, limit: Option<u64>) -> Result<Option<u64>> {
+        let free = free_bytes(&self.dir);
+        let tight = match free {
+            Some(free) if free < FREE_KEPT => Some(self.bytes()?.saturating_sub(FREE_KEPT - free)),
+            _ => None,
+        };
+        Ok(match (limit, tight) {
+            (Some(limit), Some(tight)) => Some(limit.min(tight)),
+            (limit, tight) => limit.or(tight),
+        })
     }
 
     /// Give up what is older than `cutoff`, in epoch seconds, of a kind.
@@ -493,12 +585,12 @@ impl EmbeddedSink {
     /// under its limit, or until every kind is down to its last hour.
     /// Returns what was pruned, in order, and whether the limit was met.
     pub fn fit(&mut self) -> Result<(Vec<Pruned>, bool)> {
-        let Some(limit) = self.limit else {
+        let Some(limit) = self.target(self.limit)? else {
             return Ok((Vec::new(), true));
         };
         self.settle()?;
         let mut pruned = Vec::new();
-        for kind in self.by_value()? {
+        for (kind, kept) in self.by_value()? {
             // A tenth of what is held at a time, so that it fits in a few
             // rounds and lands near the limit. Pruning is chunk-granular:
             // a chunk that reaches past the cutoff stays whole, so a round
@@ -513,11 +605,11 @@ impl EmbeddedSink {
                 };
                 let held = last - first;
                 let this = step.unwrap_or((held / 10).max(60));
-                if held <= KEPT_WHATEVER || this >= held {
+                if held <= kept || this >= held {
                     break;
                 }
-                // Never into the last hour.
-                let cutoff = (first + this).min(last - KEPT_WHATEVER);
+                // Never into what is kept of it.
+                let cutoff = (first + this).min(last - kept);
                 let before = self.bytes()?;
                 self.prune(kind, cutoff)?;
                 // A rollup tier is judged by its reach alone: the pass that
@@ -526,7 +618,7 @@ impl EmbeddedSink {
                 let moved = self.range(kind)? != Some((first, last));
                 let freed = !matches!(kind, Kind::Rollups(_)) && self.bytes()? < before;
                 if !moved && !freed {
-                    if cutoff >= last - KEPT_WHATEVER {
+                    if cutoff >= last - kept {
                         break;
                     }
                     step = Some(this * 2);
@@ -561,6 +653,45 @@ impl EmbeddedSink {
             return Err(error).context("store samples");
         }
         Ok(())
+    }
+
+    /// Give the pages compaction and pruning freed back to the
+    /// filesystem, and cut each write-ahead log back.
+    fn give_back(&self) -> Result<()> {
+        let mut failed = Failures::default();
+        for connection in [&self.metrics, &self.logs, &self.traces] {
+            failed.note(self.vacuum(connection));
+            // All of that went through the write-ahead log, which keeps
+            // the size it grew to until it is cut back. A reader in the
+            // way leaves it for the next pass.
+            failed.note(
+                connection
+                    .execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")
+                    .map_err(Into::into),
+            );
+        }
+        failed.into_result()
+    }
+
+    /// One line for each kind the store gave up some of to fit, saying how
+    /// far back it now reaches; and one if it still does not fit.
+    fn say_pruned(&self, pruned: &[Pruned], fits: bool) {
+        let limit = self
+            .limit
+            .map_or_else(|| "what the disk has".into(), human_bytes);
+        for Pruned { kind, before } in pruned {
+            eprintln!(
+                "timeless-acct: the store is over {limit}: {} before {} are gone",
+                kind.name(),
+                clock::format(*before)
+            );
+        }
+        if !fits {
+            eprintln!(
+                "timeless-acct: the store is {} with the least it keeps of everything, over {limit}",
+                self.bytes().map_or_else(|_| "?".into(), human_bytes),
+            );
+        }
     }
 
     fn command(connection: &Connection, table: &str, command: &str) -> Result<()> {
@@ -651,10 +782,14 @@ impl Sink for EmbeddedSink {
     }
 
     fn flush(&mut self) -> Result<()> {
-        self.settle()?;
-        Self::command(&self.metrics, METRICS_TABLE, "flush")?;
-        Self::command(&self.logs, LOGS_TABLE, "flush")?;
-        Self::command(&self.traces, TRACES_TABLE, "flush")?;
+        // Each is written whatever became of the others: samples that
+        // could not be stored are no reason to lose a minute of records.
+        let mut failed = Failures::default();
+        failed.note(self.settle());
+        failed.note(Self::command(&self.metrics, METRICS_TABLE, "flush"));
+        failed.note(Self::command(&self.logs, LOGS_TABLE, "flush"));
+        failed.note(Self::command(&self.traces, TRACES_TABLE, "flush"));
+        failed.into_result()?;
         // What was waiting to be written is written. A build that ends
         // five thousand processes in a minute leaves that much behind:
         // in the pages SQLite keeps of what it wrote, which it holds on
@@ -667,58 +802,32 @@ impl Sink for EmbeddedSink {
     }
 
     fn maintain(&mut self) -> Result<()> {
+        // Each step is taken whatever became of the ones before it, and
+        // fitting the store to its limit last of all: compaction writes
+        // before it frees, and is what fails first on a full disk, where
+        // giving up the oldest is what makes room.
+        let mut failed = Failures::default();
         // Vacuuming and cutting back the log are not done in a
         // transaction, and compaction is better not held open by one.
-        self.settle()?;
-        Self::command(&self.metrics, METRICS_TABLE, "compact")?;
-        Self::command(
+        failed.note(self.settle());
+        failed.note(Self::command(&self.metrics, METRICS_TABLE, "compact"));
+        failed.note(Self::command(
             &self.logs,
             LOGS_TABLE,
             &format!("optimize:{OPTIMIZE_BUDGET}"),
-        )?;
-        Self::command(
+        ));
+        failed.note(Self::command(
             &self.traces,
             TRACES_TABLE,
             &format!("optimize:{OPTIMIZE_BUDGET}"),
-        )?;
-        for connection in [&self.metrics, &self.logs, &self.traces] {
-            // Compaction replaces many small chunks with few large ones;
-            // give the pages that freed back to the filesystem.
-            //
-            // The pragma answers with a row for each page it frees, and
-            // frees a page for each row that is asked for. Run as a
-            // statement that answers nothing, it frees one.
-            let mut vacuum =
-                connection.prepare(&format!("PRAGMA incremental_vacuum({VACUUM_PAGES})"))?;
-            let mut freed = vacuum.query([])?;
-            while freed.next()?.is_some() {}
-            drop(freed);
-            drop(vacuum);
-            // All of that went through the write-ahead log, which keeps
-            // the size it grew to until it is cut back. A reader in the
-            // way leaves it for the next pass.
-            connection.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")?;
-        }
-        let (pruned, fits) = self.fit()?;
-        if let Some(limit) = self.limit {
-            for Pruned { kind, before } in &pruned {
-                eprintln!(
-                    "timeless-acct: the store is over {}: {} before {} are gone",
-                    human_bytes(limit),
-                    kind.name(),
-                    clock::format(*before)
-                );
-            }
-            if !fits {
-                eprintln!(
-                    "timeless-acct: the store is {} with the last hour of everything, over the limit of {}",
-                    human_bytes(self.bytes()?),
-                    human_bytes(limit)
-                );
-            }
+        ));
+        failed.note(self.give_back());
+        match self.fit() {
+            Ok((pruned, fits)) => self.say_pruned(&pruned, fits),
+            Err(error) => failed.note::<()>(Err(error)),
         }
         release_freed_memory();
-        Ok(())
+        failed.into_result()
     }
 
     fn footprint(&self) -> Option<Footprint> {
@@ -952,10 +1061,14 @@ mod tests {
     }
 
     /// Ten hours of everything, written an hour at a time.
+    /// Ten hours of a store. Its rollups are five-minute only: the
+    /// samples of the newest hour are what that tier is not yet all made
+    /// from, as with the default ladder they are the newest two.
     fn store_of_ten_hours(fixture: &Fixture, limit: Option<u64>) -> EmbeddedSink {
         let options = EmbeddedOptions {
             dir: fixture.path("data"),
             limit,
+            rollups: "5m@30d".into(),
             ..EmbeddedOptions::default()
         };
         let mut sink = EmbeddedSink::open(&options).unwrap();
@@ -1021,6 +1134,9 @@ mod tests {
     fn over_its_limit_the_store_gives_up_the_oldest_samples_first_and_records_last() {
         let fixture = Fixture::new("embedded_limit");
         let mut sink = store_of_ten_hours(&fixture, None);
+        // Samples first, at no more than they must keep: the day they keep
+        // while anything else can give way is the next test's.
+        sink.samples_floor = 0;
         let full = sink.bytes().unwrap();
         let hour = |sink: &EmbeddedSink, kind: Kind| -> (i64, i64) {
             let (first, last) = sink.range(kind).unwrap().unwrap();
@@ -1051,8 +1167,10 @@ mod tests {
         assert_eq!(hour(&sink, Kind::Spans), (0, 9));
         assert!(sink.bytes().unwrap() <= full * 98 / 100);
 
-        // Far over: samples down to their last hour, then spans, then
-        // records, and the last hour of each is kept whatever the limit.
+        // Far over: samples down to what is kept of them, then spans,
+        // rollups, and records down to their last hour, then samples down
+        // to what the hourly rollups are not yet made from, whatever the
+        // limit.
         sink.limit = Some(1);
         let (pruned, fits) = sink.fit().unwrap();
         assert!(!fits);
@@ -1070,8 +1188,8 @@ mod tests {
             Kind::Samples,
             Kind::Spans,
             Kind::Rollups(300),
-            Kind::Rollups(3600),
             Kind::Records,
+            Kind::Samples,
         ];
         let mut expected = by_value.iter();
         for kind in &seen {
@@ -1133,6 +1251,54 @@ mod tests {
             assert!(last - first <= 2 * 3600, "{kind:?}");
         }
         assert!(sink.footprint().unwrap().limit == Some(1));
+    }
+
+    #[test]
+    fn a_day_of_samples_is_kept_while_anything_else_can_give_way() {
+        let fixture = Fixture::new("embedded_limit_day");
+        let mut sink = store_of_ten_hours(&fixture, None);
+        sink.limit = Some(sink.bytes().unwrap() * 95 / 100);
+        let (pruned, _) = sink.fit().unwrap();
+        assert!(!pruned.is_empty());
+        // Ten hours is less than a day: spans and the rest give way, and
+        // every sample stays to rewind to.
+        assert!(pruned.iter().all(|p| p.kind != Kind::Samples), "{pruned:?}");
+        let (first, _) = sink.range(Kind::Samples).unwrap().unwrap();
+        assert_eq!((first - 1_753_000_000) / 3600, 0);
+    }
+
+    #[test]
+    fn samples_go_last_but_never_before_the_rollups_are_made_from_them() {
+        let fixture = Fixture::new("embedded_by_value");
+        let sink = EmbeddedSink::open(&options(&fixture)).unwrap();
+        // The default ladder: five minutes and an hour.
+        assert_eq!(
+            sink.by_value().unwrap(),
+            [
+                (Kind::Samples, SAMPLES_KEPT),
+                (Kind::Spans, 3600),
+                (Kind::Rollups(300), 3600),
+                (Kind::Rollups(3600), 3600),
+                (Kind::Records, 3600),
+                // The hourly tier makes a bucket an hour after it ends.
+                (Kind::Samples, 2 * 3600),
+            ]
+        );
+    }
+
+    #[test]
+    fn steps_that_fail_are_all_said_and_do_not_stop_the_rest() {
+        let mut failed = Failures::default();
+        failed.note::<()>(Ok(()));
+        assert!(failed.into_result().is_ok());
+        let mut failed = Failures::default();
+        failed.note::<()>(Err(anyhow::anyhow!("compact: database or disk is full")));
+        failed.note::<()>(Err(anyhow::anyhow!("optimize")));
+        let error = format!("{:#}", failed.into_result().unwrap_err());
+        assert!(
+            error.contains("disk is full") && error.contains("1 more"),
+            "{error}"
+        );
     }
 
     /// The ticks of one flush interval are one transaction, and so one

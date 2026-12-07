@@ -564,7 +564,14 @@ What goes first is the decision. By age alone, all kinds alike, is the
 simplest to explain, and throws away cheap records to keep expensive
 samples. So it is by value: samples, then spans, then rollups from the
 finest, then records, which are the audit trail at forty bytes each and
-go last. Within a kind, the oldest first, a tenth of what is held at a
+go last. But not samples all the way first: a store whose samples are
+down to an hour can no longer be rewound, which is what it is for, so
+samples are kept to a day while anything else can give way, and given
+up past that only at the end. And never past the hours the coarsest
+rollup tier is not yet made from: the engine makes a bucket once, from
+the raw samples there are when the bucket is done, and a bucket made
+from part of its hour is wrong without saying so
+([timeless-libsql#313](https://github.com/awksedgreep/timeless-libsql/issues/313)). Within a kind, the oldest first, a tenth of what is held at a
 time, so that it converges in a few rounds. Pruning is chunk-granular;
 a chunk that reaches past the cutoff stays whole, and a round that moved
 nothing doubles its step rather than giving up. A rollup tier is judged
