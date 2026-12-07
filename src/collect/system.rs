@@ -6,7 +6,9 @@
 
 use std::collections::HashMap;
 use std::ffi::CString;
-use std::time::Instant;
+use std::sync::mpsc::{self, Receiver};
+use std::thread;
+use std::time::{Duration, Instant};
 
 use crate::collect::{percent, rate};
 use crate::model::{labels, no_labels, Labels, MetricBatch};
@@ -62,6 +64,21 @@ pub struct SystemCollector {
     mount_labels: HashMap<String, Labels>,
     sensor_labels: HashMap<String, Labels>,
     none: Labels,
+    /// A network filesystem's fill level is asked for on a thread of its
+    /// own, which a server that has gone away keeps waiting: the answer
+    /// still to come, for each that has not answered yet.
+    asking: HashMap<String, Receiver<Option<Usage>>>,
+}
+
+/// How long a network filesystem has to say how full it is, before the
+/// tick goes on without it.
+const REMOTE_WAIT: Duration = Duration::from_millis(500);
+
+fn is_network(fstype: &str) -> bool {
+    matches!(
+        fstype,
+        "nfs" | "nfs4" | "cifs" | "smb3" | "ceph" | "glusterfs"
+    )
 }
 
 impl SystemCollector {
@@ -74,6 +91,7 @@ impl SystemCollector {
             device_labels: HashMap::new(),
             interface_labels: HashMap::new(),
             mount_labels: HashMap::new(),
+            asking: HashMap::new(),
             sensor_labels: HashMap::new(),
             none: no_labels(),
         }
@@ -731,7 +749,12 @@ impl SystemCollector {
             return;
         };
         for mount in parse_mounts(&text) {
-            let Some(usage) = statvfs(&mount.target) else {
+            let usage = if is_network(&mount.fstype) {
+                self.ask_remote(&mount.target)
+            } else {
+                statvfs(&mount.target)
+            };
+            let Some(usage) = usage else {
                 continue;
             };
             let label = self
@@ -798,6 +821,43 @@ struct Usage {
     inodes_free: f64,
 }
 
+impl SystemCollector {
+    /// How full a network filesystem is, if it says so in time. A hard
+    /// mount whose server is gone does not answer, and the thread asking
+    /// waits with it: that one is not asked again until it has answered,
+    /// so there is never more than one waiting for each.
+    fn ask_remote(&mut self, target: &str) -> Option<Usage> {
+        if let Some(waiting) = self.asking.get(target) {
+            match waiting.try_recv() {
+                // Still waiting on the server.
+                Err(mpsc::TryRecvError::Empty) => return None,
+                // It answered after the tick had gone on, or its thread
+                // could not be started: ask again.
+                _ => {
+                    self.asking.remove(target);
+                }
+            }
+        }
+        let (send, receive) = mpsc::channel();
+        let path = target.to_string();
+        let started = thread::Builder::new()
+            .name("statvfs".into())
+            .spawn(move || {
+                let _ = send.send(statvfs(&path));
+            });
+        if started.is_err() {
+            return None;
+        }
+        match receive.recv_timeout(REMOTE_WAIT) {
+            Ok(usage) => usage,
+            Err(_) => {
+                self.asking.insert(target.to_string(), receive);
+                None
+            }
+        }
+    }
+}
+
 fn statvfs(path: &str) -> Option<Usage> {
     let path = CString::new(path).ok()?;
     // SAFETY: statvfs is plain data; the call fills it or fails.
@@ -821,6 +881,24 @@ mod tests {
     use super::*;
     use crate::testutil::Fixture;
     use std::time::Duration;
+
+    #[test]
+    fn a_network_filesystem_is_asked_on_a_thread_and_answers_in_time() {
+        assert!(is_network("nfs4") && is_network("cifs"));
+        assert!(!is_network("ext4") && !is_network("btrfs"));
+        let fixture = Fixture::new("system_remote");
+        let mut collector = SystemCollector::new(fixture.root(), SystemOptions::default());
+        // Somewhere that answers at once: asked, answered, nothing left
+        // waiting.
+        let usage = collector.ask_remote("/").unwrap();
+        assert!(usage.size > 0.0);
+        assert!(collector.asking.is_empty());
+        // One that has not answered is not asked again while it has not.
+        let (_send, receive) = mpsc::channel();
+        collector.asking.insert("/net/gone".into(), receive);
+        assert!(collector.ask_remote("/net/gone").is_none());
+        assert_eq!(collector.asking.len(), 1);
+    }
 
     fn value(batch: &MetricBatch, name: &str, label: Option<(&str, &str)>) -> Option<f64> {
         batch
