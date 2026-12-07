@@ -70,8 +70,9 @@ SystemCallErrorNumber=EPERM
 # counters, are what it reads. Not PrivateUsers= nor PrivateNetwork=: exit
 # accounting is offered only in the host's namespaces.
 
-# Time to flush and checkpoint.
-TimeoutStopSec=30
+# Time to flush and checkpoint, or to finish a maintenance pass on a
+# large store; what it holds is flushed before each pass.
+TimeoutStopSec=90
 Restart=on-failure
 RestartSec=5
 

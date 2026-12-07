@@ -276,11 +276,15 @@ impl Engine {
             }
 
             let now = Instant::now();
-            if now >= flush_due {
+            let maintain = maintain_due.is_some_and(|at| now >= at);
+            // Before maintenance too: it can take longer than a service
+            // is given to stop, and what is flushed is not lost if it is
+            // killed in the middle.
+            if now >= flush_due || maintain {
                 self.report("flush", |sink| sink.flush());
                 flush_due = now + every_flush;
             }
-            if maintain_due.is_some_and(|at| now >= at) {
+            if maintain {
                 self.report("maintenance", |sink| sink.maintain());
                 maintain_due = every_maintain.map(|i| now + i);
             }
