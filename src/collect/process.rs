@@ -327,12 +327,18 @@ impl ProcessCollector {
             let Some(stat) = parse_pid_stat(&self.buf) else {
                 continue;
             };
-            sweep.processes += 1;
-
             let known = self
                 .tracked
                 .get(&pid)
                 .is_some_and(|t| t.start_ticks == stat.start_ticks);
+            // A process that has ended and is not yet reaped is no process
+            // to begin tracking: its exit has been, or will be, accounted
+            // as it is, and tracked now it would be written again as
+            // vanished once its parent reaps it.
+            if !known && matches!(stat.state, 'Z' | 'X') {
+                continue;
+            }
+            sweep.processes += 1;
             if !known {
                 if let Some(replaced) = self.tracked.remove(&pid) {
                     sweep.vanished.push(replaced);
@@ -815,6 +821,7 @@ mod tests {
         wait_ns: u64,
         flags: u64,
         cgroup: &'a str,
+        state: char,
     }
 
     impl Default for Proc<'_> {
@@ -830,6 +837,7 @@ mod tests {
                 wait_ns: 0,
                 flags: 0,
                 cgroup: "/system.slice/worker.service",
+                state: 'S',
             }
         }
     }
@@ -839,9 +847,9 @@ mod tests {
         fixture.proc_file(
             &format!("{dir}/stat"),
             &format!(
-                "{} ({}) S 1 1 1 0 -1 {} 10 0 2 0 {} {} 0 0 20 0 3 0 {} 8192000 256 \
+                "{} ({}) {} 1 1 1 0 -1 {} 10 0 2 0 {} {} 0 0 20 0 3 0 {} 8192000 256 \
                  0 0 0 0 0 0 0 0 0 0 0 0 0 17 0 0 0 0 0 0\n",
-                p.pid, p.comm, p.flags, p.utime, p.stime, p.start_ticks
+                p.pid, p.comm, p.state, p.flags, p.utime, p.stime, p.start_ticks
             ),
         );
         fixture.proc_file(
@@ -1153,6 +1161,44 @@ mod tests {
         assert_eq!(gone.peak_rss_bytes, 4096 * 1024);
         assert_eq!(gone.cmdline, "/usr/bin/worker --flag");
         assert_eq!(gone.last_seen_epoch, wall);
+    }
+
+    #[test]
+    fn a_zombie_whose_exit_was_accounted_is_not_tracked_again() {
+        let fixture = Fixture::new("process_zombie");
+        let mut collector = collector(&fixture, ProcessOptions::default());
+        let start = Instant::now();
+        let wall = BOOT + 1000.0;
+
+        write(&fixture, &Proc::default());
+        collector.sweep(start, wall, &[], &mut MetricBatch::new(1));
+        // Its exit record arrives, and is accounted, before its parent
+        // reaps it.
+        assert!(collector.forget(100).is_some());
+        write(
+            &fixture,
+            &Proc {
+                state: 'Z',
+                ..Proc::default()
+            },
+        );
+        let sweep = collector.sweep(
+            start + Duration::from_secs(10),
+            wall + 10.0,
+            &[],
+            &mut MetricBatch::new(2),
+        );
+        assert_eq!(collector.tracked_count(), 0);
+        assert!(sweep.vanished.is_empty());
+
+        fixture.remove_proc("100");
+        let sweep = collector.sweep(
+            start + Duration::from_secs(20),
+            wall + 20.0,
+            &[],
+            &mut MetricBatch::new(3),
+        );
+        assert!(sweep.vanished.is_empty(), "written twice");
     }
 
     #[test]
