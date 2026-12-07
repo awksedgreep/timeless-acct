@@ -33,6 +33,9 @@ rusqlite = { version = "0.40.1", features = ["bundled"], optional = true }
 # format, and goes in the changelog.
 timeless-ext = { git = "https://github.com/awksedgreep/timeless-libsql", rev = "efadcc867348024d130ad94a78e00b890da2139a", default-features = false, features = ["embedded"], optional = true }
 ratatui = { version = "0.29", optional = true }
+# How many columns a character takes on a terminal: two for most CJK and
+# emoji, none for a combining mark.
+unicode-width = "0.2"
 crossterm = { version = "0.28", optional = true }
 # Blocking by design: a collector on a fixed tick has no use for a runtime.
 # The host's trust store, so that planes behind an internal CA are reached.

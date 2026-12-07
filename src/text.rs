@@ -40,6 +40,37 @@ pub fn printable(text: &str) -> Cow<'_, str> {
     Cow::Owned(out)
 }
 
+/// How many columns of a terminal `text` takes.
+pub fn columns(text: &str) -> usize {
+    unicode_width::UnicodeWidthStr::width(text)
+}
+
+/// How many columns of a terminal `c` takes.
+pub fn char_columns(c: char) -> usize {
+    unicode_width::UnicodeWidthChar::width(c).unwrap_or(0)
+}
+
+/// `text` made printable, in at most `width` columns if `width` is not 0,
+/// cut with `…` where it was cut.
+pub fn shorten(text: &str, width: usize) -> String {
+    let text = printable(text);
+    if width == 0 || columns(&text) <= width {
+        return text.into_owned();
+    }
+    let mut kept = String::new();
+    let mut used = 0;
+    for c in text.chars() {
+        let wide = char_columns(c);
+        if used + wide > width.saturating_sub(1) {
+            break;
+        }
+        used += wide;
+        kept.push(c);
+    }
+    kept.push('…');
+    kept
+}
+
 /// Whether `text` has anything a terminal would act on.
 #[cfg_attr(not(feature = "watch"), allow(dead_code))]
 pub fn has_acted_on(text: &str) -> bool {
@@ -76,6 +107,16 @@ mod tests {
         assert_eq!(printable("x\u{9b}2J"), "x\\x9b2J");
         // A right-to-left override.
         assert_eq!(printable("evil\u{202e}txt.sh"), "evil\\u{202e}txt.sh");
+    }
+
+    #[test]
+    fn a_text_is_shortened_to_the_columns_it_takes() {
+        assert_eq!(shorten("make -j8", 20), "make -j8");
+        assert_eq!(shorten("abcdefghij", 5), "abcd…");
+        // Two columns a character.
+        assert_eq!(shorten("編譯器編譯器", 7), "編譯器…");
+        assert_eq!(columns(&shorten("編譯器編譯器", 6)), 5);
+        assert_eq!(shorten("編譯器編譯器", 0), "編譯器編譯器");
     }
 
     #[test]

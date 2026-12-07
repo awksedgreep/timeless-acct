@@ -17,7 +17,7 @@ use crate::query::{nodes, open, open_as, tree};
 use crate::sink::embedded::{
     release_freed_memory, LOGS_DB, LOGS_TABLE, METRICS_DB, METRICS_TABLE, TRACES_DB, TRACES_TABLE,
 };
-use crate::text::printable;
+use crate::text::{printable, shorten};
 
 use super::data::{Series, Source};
 
@@ -829,15 +829,6 @@ fn job_command(name: &str, attributes: &Value, width: usize) -> String {
         Some(first) => format!("{} → {now}", shorten(first, width)),
         None => now,
     }
-}
-
-fn shorten(text: &str, width: usize) -> String {
-    let text = printable(text);
-    if width == 0 || text.chars().count() <= width {
-        return text.to_string();
-    }
-    let kept: String = text.chars().take(width.saturating_sub(1)).collect();
-    format!("{kept}…")
 }
 
 /// What can be looked for in a process of a job: what it ran, what it was

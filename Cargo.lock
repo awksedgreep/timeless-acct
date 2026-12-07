@@ -1323,6 +1323,7 @@ dependencies = [
  "serde_json",
  "signal-hook",
  "timeless-ext",
+ "unicode-width 0.2.0",
  "ureq",
 ]
 

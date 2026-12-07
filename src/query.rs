@@ -21,7 +21,7 @@ use crate::sink::embedded::{
     self, LOGS_DB, LOGS_TABLE, METRICS_DB, METRICS_TABLE, TRACES_DB, TRACES_TABLE,
 };
 use crate::taskstats::epoch_now;
-use crate::text::printable;
+use crate::text::{printable, shorten};
 
 pub(crate) fn open(dir: &Path, name: &str) -> Result<Connection> {
     Ok(open_as(dir, name)?.0)
@@ -454,17 +454,6 @@ impl Node {
             None => now,
         }
     }
-}
-
-/// `text` made printable, in at most `width` characters if `width` is
-/// not 0.
-fn shorten(text: &str, width: usize) -> String {
-    let text = printable(text);
-    if width == 0 || text.chars().count() <= width {
-        return text.to_string();
-    }
-    let kept: String = text.chars().take(width.saturating_sub(1)).collect();
-    format!("{kept}…")
 }
 
 pub(crate) fn nodes(connection: &Connection, trace: &[u8]) -> Result<Vec<Node>> {

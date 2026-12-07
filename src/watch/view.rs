@@ -8,7 +8,7 @@ use ratatui::Frame;
 
 use crate::accounting::{human_bytes, human_duration};
 use crate::clock;
-use crate::text::has_acted_on;
+use crate::text::{char_columns, has_acted_on};
 
 use super::data::Snapshot;
 use super::state::{Sort, State, Tab};
@@ -910,26 +910,34 @@ pub fn fold(text: &str, width: usize) -> Vec<String> {
     let mut lines = Vec::new();
     let mut line = String::new();
     let mut length = 0;
+    // In columns of the terminal, which a character can take two of.
     for word in text.split(' ') {
         let mut word: Vec<char> = word.chars().collect();
-        if length > 0 && length + 1 + word.len() > width {
+        let wide = |chars: &[char]| chars.iter().map(|c| char_columns(*c)).sum::<usize>();
+        if length > 0 && length + 1 + wide(&word) > width {
             lines.push(std::mem::take(&mut line));
             length = 0;
         }
         // A word longer than a line: a path, or an argument with no
         // spaces in it.
-        while word.len() > width {
+        while wide(&word) > width {
             if length > 0 {
                 lines.push(std::mem::take(&mut line));
             }
-            lines.push(word.drain(..width).collect());
+            let mut fits = 0;
+            let mut used = 0;
+            while fits < word.len() && used + char_columns(word[fits]) <= width {
+                used += char_columns(word[fits]);
+                fits += 1;
+            }
+            lines.push(word.drain(..fits.max(1)).collect());
             length = 0;
         }
         if length > 0 {
             line.push(' ');
             length += 1;
         }
-        length += word.len();
+        length += wide(&word);
         line.extend(word);
     }
     if !line.is_empty() || lines.is_empty() {
@@ -1441,6 +1449,8 @@ mod tests {
         );
         assert_eq!(fold("", 10), [""]);
         assert_eq!(fold("héllo wörld", 5), ["héllo", "wörld"]);
+        // Two columns a character.
+        assert_eq!(fold("編譯器編譯器", 6), ["編譯器", "編譯器"]);
     }
 
     #[test]
