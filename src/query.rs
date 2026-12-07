@@ -256,8 +256,7 @@ pub fn exits(args: &ExitsArgs) -> Result<()> {
 
     // The indexed keys are hidden columns of the table; each of these is an
     // index lookup.
-    let mut sql =
-        format!("SELECT ts, message, metadata FROM {LOGS_TABLE} WHERE ts BETWEEN ?1 AND ?2");
+    let mut sql = format!("SELECT ts, metadata FROM {LOGS_TABLE} WHERE ts BETWEEN ?1 AND ?2");
     let mut values: Vec<Sql> = vec![
         Sql::Integer((since * 1e6) as i64),
         Sql::Integer((until * 1e6) as i64),
@@ -277,7 +276,10 @@ pub fn exits(args: &ExitsArgs) -> Result<()> {
             sql.push_str(&format!(" AND {column} = ?{}", values.len()));
         }
     }
-    sql.push_str(" ORDER BY ts DESC");
+    // A summary is the same whatever the order; a listing is newest first.
+    if !args.summary {
+        sql.push_str(" ORDER BY ts DESC");
+    }
     // User and unit are read from each record, not indexed: only bound the
     // store's work when every filter is one it can apply itself and this is
     // a listing, not a summary over the whole window.
@@ -311,7 +313,7 @@ pub fn exits(args: &ExitsArgs) -> Result<()> {
     }
     while let Some(row) = rows.next()? {
         let ts: i64 = row.get(0)?;
-        let metadata: String = row.get(2)?;
+        let metadata: String = row.get(1)?;
         let record: Value = serde_json::from_str(&metadata)?;
         if record["kind"] != "exit" {
             continue;
