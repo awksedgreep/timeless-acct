@@ -6,7 +6,8 @@ timeless-acct watch --at "2026-09-29 03:12" --view jobs   # a moment, and a view
 timeless-acct watch --data-dir /srv/copies/web-1          # another store
 ```
 
-It reads your own store if you have one, and the host's otherwise: see
+It reads your own store if you have one, then the installed collector's
+`data` subdirectory if it holds a store, and the host's otherwise: see
 [where the store is](running.md#where-the-store-is).
 
 Four views of one moment: the units, the processes, the jobs that ran in

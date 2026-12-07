@@ -2,9 +2,8 @@
 //!
 //! Two places, each standard: the host's, which the service writes, and a
 //! user's own, for a collector run by hand. A collector writes the one that
-//! fits who runs it; a reader reads its user's own if there is one, and
-//! the host's otherwise. So starting, watching, and stopping need nothing
-//! said about where.
+//! fits who runs it; a reader reads its user's own if there is one, then
+//! the installed collector's `data` subdirectory, then the host's.
 
 use std::ffi::OsString;
 use std::io::ErrorKind;
@@ -55,7 +54,7 @@ pub fn to_write(given: Option<PathBuf>) -> PathBuf {
 }
 
 /// The store a reader reads: the one it was given, or its user's own if
-/// there is one, or the host's.
+/// there is one, or its installed collector's `data` directory, or the host's.
 pub fn to_read(given: Option<PathBuf>) -> Result<PathBuf> {
     if let Some(dir) = given {
         return Ok(dir);
@@ -66,6 +65,11 @@ pub fn to_read(given: Option<PathBuf>) -> Result<PathBuf> {
 fn choose(own: Option<PathBuf>, host: &Path) -> Result<PathBuf> {
     if let Some(own) = own.as_ref().filter(|own| own.join(METRICS_DB).exists()) {
         return Ok(own.clone());
+    }
+    if let Some(data) = own.as_ref().map(|own| own.join("data")) {
+        if data.join(METRICS_DB).exists() {
+            return Ok(data);
+        }
     }
     match host.join(METRICS_DB).try_exists() {
         Ok(true) => return Ok(host.to_path_buf()),
@@ -78,7 +82,11 @@ fn choose(own: Option<PathBuf>, host: &Path) -> Result<PathBuf> {
     }
     let mut places = String::new();
     if let Some(own) = &own {
-        places.push_str(&format!("{}, nor ", own.display()));
+        places.push_str(&format!(
+            "{}, {}, nor ",
+            own.display(),
+            own.join("data").display()
+        ));
     }
     bail!(
         "no store yet: nothing in {places}{}. `timeless-acct run` makes one, \
@@ -125,7 +133,7 @@ mod tests {
     }
 
     #[test]
-    fn a_reader_reads_its_own_store_and_the_hosts_otherwise() {
+    fn a_reader_prefers_its_own_store_then_installed_data_then_the_host() {
         let fixture = Fixture::new("place_choose");
         let own = fixture.path("own");
         let host = fixture.path("host");
@@ -139,6 +147,11 @@ mod tests {
         std::fs::write(host.join(METRICS_DB), b"").unwrap();
         assert_eq!(choose(Some(own.clone()), &host).unwrap(), host);
         assert_eq!(choose(None, &host).unwrap(), host);
+
+        let installed = own.join("data");
+        std::fs::create_dir(&installed).unwrap();
+        std::fs::write(installed.join(METRICS_DB), b"").unwrap();
+        assert_eq!(choose(Some(own.clone()), &host).unwrap(), installed);
 
         std::fs::write(own.join(METRICS_DB), b"").unwrap();
         assert_eq!(choose(Some(own.clone()), &host).unwrap(), own);
