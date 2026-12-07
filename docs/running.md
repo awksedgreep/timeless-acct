@@ -15,7 +15,10 @@ choices it leaves open.
 | `/usr/local/lib/systemd/system/timeless-acct.service` | [the unit](../dist/timeless-acct.service) |
 
 The service runs as the `timeless-acct` user, holding the three
-capabilities it uses and no others, and records into
+capabilities it uses and no others, in a sandbox that `systemd-analyze
+security timeless-acct` scores 2.3 (OK): it cannot write outside its
+store, load modules, change the clock, make namespaces, or make the
+system calls of an administrator. It records into
 `/var/lib/timeless-acct`. Members of the `timeless-acct` group may read
 that store; the script adds whoever ran it through `sudo`, and others are
 added with `sudo usermod -aG timeless-acct NAME`. A new member is a member

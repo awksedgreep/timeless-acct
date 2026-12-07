@@ -49,10 +49,26 @@ ProtectSystem=strict
 ProtectHome=read-only
 PrivateTmp=yes
 ProtectKernelModules=yes
+ProtectKernelTunables=yes
+ProtectKernelLogs=yes
 ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+PrivateDevices=yes
 RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+RemoveIPC=yes
 LockPersonality=yes
 MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged @resources
+SystemCallErrorNumber=EPERM
+# Not ProtectProc= nor ProcSubset=: every process, and the system's
+# counters, are what it reads. Not PrivateUsers= nor PrivateNetwork=: exit
+# accounting is offered only in the host's namespaces.
 
 # Time to flush and checkpoint.
 TimeoutStopSec=30
