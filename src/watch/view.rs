@@ -19,8 +19,11 @@ use super::store::{ago, Exit, Incident, Job};
 pub struct Detail {
     /// Epoch seconds, as of the last look at the clock.
     pub now: f64,
-    /// The first and last moments the store holds.
+    /// The first and last moments the store holds anything of.
     pub range: Option<(f64, f64)>,
+    /// The first moment it holds samples of: before it, only exits and
+    /// jobs.
+    pub samples_from: Option<f64>,
     /// The selected row's figure over the minutes up to the moment, and
     /// what it is a figure of.
     pub history: Vec<(f64, f64)>,
@@ -221,6 +224,10 @@ fn draw_header(frame: &mut Frame, area: Rect, state: &State, snapshot: &Snapshot
         let why = match (state.at, detail.range) {
             (Some(_), None) | (None, None) => "The store holds nothing yet.".to_string(),
             (Some(at), Some((first, _))) if at < first => "Before the store began.".to_string(),
+            (Some(at), Some(_)) if detail.samples_from.is_some_and(|from| at < from) => {
+                "No samples are kept from then: what ended, and what ran, are in views 3 and 4."
+                    .to_string()
+            }
             _ => "Nothing was recorded at this moment: the collector was not running.".to_string(),
         };
         frame.render_widget(Paragraph::new(Span::styled(why, WARN)), inner);
@@ -1091,6 +1098,14 @@ mod tests {
         state.at = Some(1_752_500_000.0);
         let text = screen(&mut state, &empty, &detail());
         assert!(text.contains("the collector was not running"), "{text}");
+
+        // Kept longer than samples: what ended then is still there.
+        let older = Detail {
+            samples_from: Some(1_752_600_000.0),
+            ..detail()
+        };
+        let text = screen(&mut state, &empty, &older);
+        assert!(text.contains("No samples are kept from then"), "{text}");
 
         let nothing = Detail {
             range: None,

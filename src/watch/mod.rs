@@ -55,16 +55,19 @@ const JOB: f64 = 3600.0;
 /// How long the first of a reading of the records may take before the
 /// screen is drawn with what it found.
 const FIRST_READING: Duration = Duration::from_millis(150);
-/// How long the timeline is kept before it is read again, while now is
-/// what is looked at.
-const TIMELINE: Duration = Duration::from_secs(10);
 
 /// Now, read from the kernel.
 struct Live {
     system: SystemCollector,
     processes: ProcessCollector,
     units: Option<UnitCollector>,
+    /// When the containers there are were last looked for: a walk of
+    /// every control group, and they come and go seldom.
+    containers_at: Option<Instant>,
 }
+
+/// How often the containers there are are looked for again.
+const CONTAINERS: Duration = Duration::from_secs(30);
 
 impl Live {
     fn new() -> Result<Self> {
@@ -75,12 +78,16 @@ impl Live {
             // Everything is on the screen that is there to be seen; what is
             // worth a series of its own is the store's concern.
             min_age: 0.0,
+            // Open files and time waiting for a CPU are not on the screen,
+            // and are most of what a sweep costs.
+            full: false,
             ..ProcessOptions::default()
         };
         Ok(Self {
             system: SystemCollector::new(root.clone(), SystemOptions::default()),
             processes: ProcessCollector::new(root.clone(), options, Units::from_system(), boot),
             units: UnitCollector::new(root),
+            containers_at: None,
         })
     }
 
@@ -98,7 +105,13 @@ impl Live {
         self.system.collect(now, &mut batch);
         let sweep = self.processes.sweep(now, wall, &[], &mut batch);
         if let Some(units) = &mut self.units {
-            self.processes.set_containers(units.containers());
+            if self
+                .containers_at
+                .is_none_or(|at| now.duration_since(at) >= CONTAINERS)
+            {
+                self.processes.set_containers(units.containers());
+                self.containers_at = Some(now);
+            }
             units.collect(now, &sweep.cgroups, &mut batch);
         }
         Snapshot::read(wall, &mut Sampled::new(&batch))
@@ -117,6 +130,11 @@ struct Watch {
     within: f64,
     /// When the timeline was read, and of which stretch.
     timeline_read: Option<(Instant, (f64, f64))>,
+    /// Where the store was when it was last read: what was read of it is
+    /// read again only when it has moved.
+    seen: Option<[i64; 3]>,
+    /// The selected row's history, and what it was read for.
+    history_read: Option<(String, Vec<(f64, f64)>)>,
     /// The reading of the records that is under way, or done.
     hunt: Option<Hunt>,
 }
@@ -172,15 +190,36 @@ impl Watch {
             width: 100,
             within: WITHIN * SPACING,
             timeline_read: None,
+            seen: None,
+            history_read: None,
             hunt: None,
         })
+    }
+
+    /// Whether the store has been written to since it was last read; and
+    /// if it has, how far it now reaches, and nothing kept of the last
+    /// reading of it.
+    fn store_moved(&mut self) -> bool {
+        let version = self.store.version();
+        if self.seen == Some(version) {
+            return false;
+        }
+        self.seen = Some(version);
+        let reached = self.store.range();
+        self.detail.range = reached.map(store::Reached::bounds);
+        self.detail.samples_from = reached.map(|r| r.samples_from);
+        self.timeline_read = None;
+        self.history_read = None;
+        true
     }
 
     /// Read the moment looked at.
     fn read_moment(&mut self) {
         self.detail.now = epoch_now();
-        self.detail.range = self.store.range();
-        self.pace();
+        // Its pace, again where the store has moved, or the moment has.
+        if self.store_moved() || !self.state.is_live() {
+            self.pace();
+        }
         self.snapshot = match self.state.at {
             None => self.live.read(),
             Some(at) => Snapshot::read(at, &mut self.store.at(at, self.within)),
@@ -228,9 +267,9 @@ impl Watch {
         let column = span / 100.0;
         let to = (to / column).ceil() * column;
         let window = (to - span, to);
-        let fresh = self.timeline_read.is_some_and(|(at, read)| {
-            read == window && (!self.state.is_live() || at.elapsed() < TIMELINE)
-        });
+        // The same stretch of a store that has not moved since is the
+        // same timeline.
+        let fresh = self.timeline_read.is_some_and(|(_, read)| read == window);
         if fresh {
             return;
         }
@@ -280,9 +319,17 @@ impl Watch {
                 };
                 self.state.clamp(rows);
                 if let Some((metric, key, want, title)) = history_of(&self.state, &self.snapshot) {
-                    self.detail.history =
-                        self.store
-                            .history(metric, key, &want, until - HISTORY, until);
+                    let asked = format!("{metric} {key} {want} {until}");
+                    self.detail.history = match &self.history_read {
+                        Some((read, history)) if *read == asked => history.clone(),
+                        _ => {
+                            let history =
+                                self.store
+                                    .history(metric, key, &want, until - HISTORY, until);
+                            self.history_read = Some((asked, history.clone()));
+                            history
+                        }
+                    };
                     self.detail.history_of = title;
                 }
             }
@@ -366,11 +413,12 @@ impl Watch {
             // The last to end, and the store stops at a screen's worth.
             self.hunt = None;
             self.detail.looking = None;
+            // A screen's worth, which is little to give back: what a
+            // reading of pages takes is given back after each page.
             match self.store.exits_latest(from, upto, ROWS) {
                 Ok(exits) => self.detail.exits = exits,
                 Err(error) => self.detail.error = Some(format!("{error:#}")),
             }
-            self.store.release();
             return;
         }
 
@@ -781,6 +829,9 @@ pub fn watch(args: &WatchArgs) -> Result<()> {
                     }
                     match watch.state.key(key, epoch_now(), watch.detail.range) {
                         Changed::Moment => changed = Changed::Moment,
+                        Changed::Selection if changed != Changed::Moment => {
+                            changed = Changed::Selection
+                        }
                         Changed::View if changed == Changed::Nothing => changed = Changed::View,
                         Changed::Go => {
                             watch.go();
@@ -796,7 +847,10 @@ pub fn watch(args: &WatchArgs) -> Result<()> {
                     }
                 }
             }
-            if changed == Changed::Moment {
+            if changed == Changed::Selection {
+                // The moment is the one read: only what goes with the row.
+                watch.read_detail();
+            } else if changed == Changed::Moment {
                 if watch.state.is_live() && read_at.elapsed() < refresh {
                     // Now has been read already; only what goes with it
                     // has changed.
@@ -818,7 +872,7 @@ pub fn watch(args: &WatchArgs) -> Result<()> {
             // A moment in the past does not change. How long ago it was
             // does, and how far the store goes.
             watch.detail.now = epoch_now();
-            watch.detail.range = watch.store.range();
+            watch.store_moved();
         }
     }
     Ok(())

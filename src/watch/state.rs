@@ -66,6 +66,9 @@ pub enum Changed {
     View,
     /// Which moment, or which part of it: there is reading to do.
     Moment,
+    /// Which row, or which of the rows: what goes with the moment is to
+    /// be read again, and not the moment.
+    Selection,
     /// The selected row is to be opened: a unit into its processes, a
     /// process or an exit into what is known of it.
     Open,
@@ -400,7 +403,7 @@ impl State {
             _ => return Changed::Nothing,
         }
         // Another row selected has another history to read.
-        Changed::Moment
+        Changed::Selection
     }
 
     fn wanted(&self, texts: &[&str]) -> bool {

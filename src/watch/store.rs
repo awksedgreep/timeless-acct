@@ -39,6 +39,21 @@ pub struct Exit {
     pub command: String,
 }
 
+/// How far the store reaches, in epoch seconds: the first moment it holds
+/// anything of, the last, and the first it holds samples of.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Reached {
+    pub first: f64,
+    pub last: f64,
+    pub samples_from: f64,
+}
+
+impl Reached {
+    pub fn bounds(self) -> (f64, f64) {
+        (self.first, self.last)
+    }
+}
+
 /// A job: the processes of one trace.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Job {
@@ -137,25 +152,84 @@ impl Store {
         release_freed_memory();
     }
 
-    /// The first and last moments the store holds samples of.
-    pub fn range(&self) -> Option<(f64, f64)> {
-        let bound = |key: &str| -> Option<f64> {
-            let value: Sql = self
-                .metrics
-                .query_row(
-                    "SELECT value FROM timeless_stats(?1) WHERE key = ?2",
-                    params![METRICS_TABLE, key],
-                    |row| row.get(0),
-                )
-                .ok()?;
-            match value {
+    /// Where the store is: a number for each database that changes when,
+    /// and only when, another connection has written to it. Asked for
+    /// often, and costs nothing: what is read from the store is read
+    /// again when this has moved.
+    pub fn version(&self) -> [i64; 3] {
+        let of = |connection: Option<&Connection>| {
+            connection
+                .and_then(|c| {
+                    c.query_row("PRAGMA data_version", [], |row| row.get(0))
+                        .ok()
+                })
+                .unwrap_or(0)
+        };
+        [
+            of(Some(&self.metrics)),
+            of(Some(&self.logs)),
+            of(self.traces.as_ref()),
+        ]
+    }
+
+    /// The first and last moments the store holds anything of, and the
+    /// first it holds samples of: records and spans are kept longer than
+    /// samples, and a moment before the samples still has its exits and
+    /// jobs to show.
+    pub fn range(&self) -> Option<Reached> {
+        let (first, last) = self.samples_range()?;
+        let block = |connection: Option<&Connection>, table: &str, per_second: f64| {
+            connection
+                .and_then(|c| {
+                    c.query_row(
+                        &format!("SELECT min(ts_min) FROM {table}_blocks"),
+                        [],
+                        |row| row.get::<_, Option<i64>>(0),
+                    )
+                    .ok()
+                    .flatten()
+                })
+                .map(|ts| ts as f64 / per_second)
+        };
+        let records = block(Some(&self.logs), LOGS_TABLE, 1e6);
+        let spans = block(self.traces.as_ref(), TRACES_TABLE, 1e9);
+        let earliest = [records, spans].into_iter().flatten().fold(first, f64::min);
+        Some(Reached {
+            first: earliest,
+            last,
+            samples_from: first,
+        })
+    }
+
+    /// The first and last moments the store holds samples of, in one
+    /// question to the engine.
+    fn samples_range(&self) -> Option<(f64, f64)> {
+        let mut statement = self
+            .metrics
+            .prepare_cached(
+                "SELECT key, value FROM timeless_stats(?1) WHERE key IN ('ts_min', 'ts_max')",
+            )
+            .ok()?;
+        let rows = statement
+            .query_map(params![METRICS_TABLE], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, Sql>(1)?))
+            })
+            .ok()?;
+        let (mut first, mut last) = (None, None);
+        for (key, value) in rows.flatten() {
+            let value = match value {
                 Sql::Integer(n) => Some(n as f64),
                 Sql::Real(n) => Some(n),
                 Sql::Text(text) => text.parse().ok(),
                 _ => None,
+            };
+            match key.as_str() {
+                "ts_min" => first = value,
+                "ts_max" => last = value,
+                _ => {}
             }
-        };
-        Some((bound("ts_min")?, bound("ts_max")?)).filter(|(first, last)| last >= first)
+        }
+        Some((first?, last?)).filter(|(first, last)| last >= first)
     }
 
     /// The store at one moment: for each series, its last sample in the
@@ -1010,10 +1084,56 @@ mod tests {
     }
 
     #[test]
+    fn the_store_reaches_back_as_far_as_its_records_do() {
+        let fixture = Fixture::new("watch_store_reach");
+        let options = EmbeddedOptions {
+            dir: fixture.path("data"),
+            ..EmbeddedOptions::default()
+        };
+        let mut sink = EmbeddedSink::open(&options).unwrap();
+        let mut metrics = MetricBatch::new(1_753_000_000);
+        metrics.samples = batch().samples;
+        // An exit from before the samples that are kept.
+        sink.write(
+            "host-a",
+            &Tick {
+                metrics: &metrics,
+                events: &[exit(1_752_990_000.0, 70, "0", "cc -c a.c")],
+                spans: &[],
+            },
+        )
+        .unwrap();
+        sink.flush().unwrap();
+        let store = Store::open(&fixture.path("data"), None).unwrap();
+        let before = store.version();
+        let reached = store.range().unwrap();
+        assert_eq!(reached.first, 1_752_990_000.0);
+        assert_eq!(reached.samples_from, 1_753_000_000.0);
+        assert_eq!(reached.last, 1_753_000_000.0);
+
+        // Asking moves nothing; a flush of what was written does.
+        assert_eq!(store.version(), before);
+        sink.write(
+            "host-a",
+            &Tick {
+                metrics: &MetricBatch::new(0),
+                events: &[exit(1_753_000_005.0, 71, "0", "ls")],
+                spans: &[],
+            },
+        )
+        .unwrap();
+        sink.flush().unwrap();
+        assert_ne!(store.version(), before);
+    }
+
+    #[test]
     fn a_moment_is_read_back_as_it_was_written() {
         let fixture = Fixture::new("watch_store_moment");
         let store = store(&fixture);
-        assert_eq!(store.range(), Some((1_753_000_000.0, 1_753_000_020.0)));
+        assert_eq!(
+            store.range().map(Reached::bounds),
+            Some((1_753_000_000.0, 1_753_000_020.0))
+        );
 
         let live = Snapshot::read(0.0, &mut super::super::data::Sampled::new(&batch()));
         let past = Snapshot::read(0.0, &mut store.at(1_753_000_000.0, 30.0));

@@ -38,6 +38,10 @@ pub struct ProcessOptions {
     pub cmdline_max: usize,
     /// Whether the kernel is recording block I/O delay.
     pub delay_accounting: bool,
+    /// Whether the figures nobody looks at live are read: open files,
+    /// which walks every descriptor of every process, and time waiting
+    /// for a CPU. A collector reads them; a screen of now does not.
+    pub full: bool,
 }
 
 impl Default for ProcessOptions {
@@ -47,6 +51,7 @@ impl Default for ProcessOptions {
             kernel_threads: false,
             cmdline_max: 1024,
             delay_accounting: false,
+            full: true,
         }
     }
 }
@@ -378,7 +383,8 @@ impl ProcessCollector {
             };
             // Counting file descriptors walks every fd of every process:
             // only for the few old enough to be reported.
-            let old_enough = wall - previous.start_epoch >= self.options.min_age
+            let old_enough = self.options.full
+                && wall - previous.start_epoch >= self.options.min_age
                 && !(previous.kernel_thread && !self.options.kernel_threads);
             let fds = old_enough
                 .then(|| {
@@ -649,12 +655,15 @@ impl ProcessCollector {
             .read_pid(pid, "io", &mut self.buf)
             .ok()
             .map(|()| parse_pid_io(&self.buf));
-        let wait_ns = self
-            .root
-            .read_pid(pid, "schedstat", &mut self.buf)
-            .ok()
-            .and_then(|()| parse_pid_schedstat(&self.buf))
-            .map(|sched| sched.wait_ns);
+        let wait_ns = if self.options.full {
+            self.root
+                .read_pid(pid, "schedstat", &mut self.buf)
+                .ok()
+                .and_then(|()| parse_pid_schedstat(&self.buf))
+                .map(|sched| sched.wait_ns)
+        } else {
+            None
+        };
         Counters {
             utime: stat.utime,
             stime: stat.stime,
