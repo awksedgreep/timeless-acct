@@ -1,6 +1,6 @@
 # What it costs
 
-Measured at the default intervals, on a 22-CPU workstation running a
+Measured with timeless-libsql 0.8, at the default intervals, on a 22-CPU workstation running a
 desktop, a browser, a dozen containers, and a Rust build: about 530
 processes, 190 of them old enough for series of their own, 74 units, and
 between 13 and 30 processes ending every second.
@@ -43,12 +43,17 @@ A server that ends fewer processes will be well under it.
 | **all of it** | **about 200 to 300 MB** | | **about 9 to 12 GB, at 180 days** |
 
 The rollups cost more than the samples they are made of, at one small
-chunk per series per hour, and the catalog was never emptied. Both are
-fixed in the engine and not yet released
-([timeless-libsql#81](https://github.com/awksedgreep/timeless-libsql/issues/81),
-[#82](https://github.com/awksedgreep/timeless-libsql/issues/82)): with
-them the rollup rows are about half, and a series goes with its last
-rollup instead of staying. Until then the catalog row keeps growing.
+chunk per series per hour, and the catalog was never emptied. Both were
+fixed in timeless-libsql 0.8.7
+([#81](https://github.com/awksedgreep/timeless-libsql/issues/81),
+[#82](https://github.com/awksedgreep/timeless-libsql/issues/82)), after
+these figures: the rollup rows are about half, and a series goes with its
+last rollup instead of staying.
+
+On 0.15, the engine 0.3.0 is built with, the same workstation's first
+hours were about 18 MB of data an hour, all of it together (samples 8.5
+and their index 2, records 3.7, spans 4.4), and the collector 38 MB resident and
+0.8% of one CPU; a full re-measure is to come.
 
 For a sense of scale: a week of every process on a busy workstation is
 about 2 GB, and its samples alone 0.4.
@@ -68,9 +73,9 @@ index of that store, and grows with it.
 A process that lives for thirty seconds is fifteen series, so the number
 of series is the number of processes there have been, and not the number
 there are. The workstation above made between 1,000 and 4,000 series an
-hour. At 1.9 KB each that is 50 to 180 MB a day. With the engine as
-released it does not level off: retention removes a series' data and
-leaves the series. With
+hour. At 1.9 KB each that is 50 to 180 MB a day. Before timeless-libsql
+0.8.7 it did not level off: retention removed a series' data and left the
+series. Since
 [timeless-libsql#82](https://github.com/awksedgreep/timeless-libsql/issues/82)
 a series goes with its last rollup chunk, which at the defaults is after
 180 days: 3 to 10 GB of memory at the most, on this workstation, and a

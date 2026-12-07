@@ -148,14 +148,16 @@ processes that end between two samples, and other users' I/O;
 
 ## Status
 
-Version 0.2.5. Collection, both sinks, the viewer, and the three query
+Version 0.3.0. Collection, both sinks, the viewer, and the three query
 commands work and
-are tested against a live kernel, on a host run by systemd with the unified
-control group hierarchy. [What is not here yet](#what-is-not-here-yet)
+are tested against a live kernel, on Arch Linux (kernel 7.2) run by systemd
+with the unified control group hierarchy (cgroup v2), and on production
+pods. Without cgroup v2 there are no units; the rest works. [What is not here yet](#what-is-not-here-yet)
 is listed at the end, and [DESIGN.md](DESIGN.md) explains the decisions.
 
-Linux only, x86-64 and aarch64. Exit accounting needs Linux 5.19 or later to
-account a multi-threaded process as one process.
+Linux only, x86-64 and aarch64; the container image is x86-64 only, and
+on aarch64 it is built from source. Exit accounting needs Linux 5.19 or
+later to account a multi-threaded process as one process.
 
 ## What is not here yet
 

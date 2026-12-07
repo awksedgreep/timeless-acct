@@ -93,10 +93,10 @@ the service needs from the host:
 sudo podman run -d --name timeless-acct \
   --pid=host --network=host --cgroupns=host --uts=host \
   --cap-drop=all --cap-add=NET_ADMIN,SYS_PTRACE,DAC_READ_SEARCH \
-  --read-only \
+  --security-opt no-new-privileges --read-only \
   -v /etc/passwd:/etc/passwd:ro -v /etc/group:/etc/group:ro \
   -v /var/lib/timeless-acct:/var/lib/timeless-acct \
-  ghcr.io/awksedgreep/timeless-acct:0.2.5
+  ghcr.io/awksedgreep/timeless-acct:0.3.0
 
 sudo podman exec -it timeless-acct timeless-acct watch
 ```
@@ -109,6 +109,7 @@ sudo podman exec -it timeless-acct timeless-acct watch
 | `--cgroupns=host` | units under their names, not `/` |
 | `--uts=host` | the host's name, not the container's |
 | the three capabilities | as the service: see [Privileges](#privileges) |
+| `no-new-privileges` | nothing it runs can gain more |
 | `/etc/passwd`, `/etc/group` | users and groups by name |
 
 `timeless-acct check` in the same container says whether it got them.
@@ -160,8 +161,9 @@ pressure stall information   available
 process I/O                  visible for 114 of 521 processes
 scheduler wait               visible for 521 of 521 processes
 
-metrics plane                http://127.0.0.1:8428  answering, version 0.8.5
-logs plane                   http://127.0.0.1:9428  answering, version 0.8.5
+metrics plane                http://127.0.0.1:8428  answering, version 0.9.0
+logs plane                   http://127.0.0.1:9428  answering, version 0.9.0
+traces plane                 http://127.0.0.1:10428  answering, version 0.9.0
 ```
 
 ## Privileges
