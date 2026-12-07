@@ -86,15 +86,18 @@ impl Ending {
 
 /// Whether a record's status is a failure: anything but a clean exit, an
 /// unknown ending, and a writer whose reader had gone.
+#[cfg_attr(not(feature = "embedded"), allow(dead_code))]
 pub fn is_failure(status: &str) -> bool {
     !matches!(status, "0" | "unknown" | "" | "SIGPIPE")
 }
 
 /// The longest command name the kernel keeps: `TASK_COMM_LEN` less its
 /// terminating zero. A longer name is recorded cut to this.
+#[cfg_attr(not(feature = "embedded"), allow(dead_code))]
 pub const COMM_LEN: usize = 15;
 
 /// A command name as the kernel would have recorded it.
+#[cfg_attr(not(feature = "embedded"), allow(dead_code))]
 pub fn as_recorded(comm: &str) -> &str {
     let mut end = comm.len().min(COMM_LEN);
     while !comm.is_char_boundary(end) {
@@ -105,6 +108,7 @@ pub fn as_recorded(comm: &str) -> &str {
 
 /// A status as it is recorded, from one typed: `1`, `SIGSEGV`, `segv`,
 /// `sigsegv`, or a signal's number as `SIG11`.
+#[cfg_attr(not(feature = "embedded"), allow(dead_code))]
 pub fn as_status(typed: &str) -> String {
     let typed = typed.trim();
     if typed.bytes().all(|b| b.is_ascii_digit()) || typed.eq_ignore_ascii_case("unknown") {

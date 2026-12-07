@@ -14,10 +14,43 @@ use crate::procfs::system::{cpu_list_len, parse_stat};
 use crate::procfs::ProcRoot;
 use crate::taskstats::Listener;
 
+/// The CPUs an exit can be heard on: the kernel sends each to the
+/// listeners registered for the CPU the process ended on, so a CPU left
+/// out is a share of exits never heard of, and never counted as lost.
+///
+/// The possible CPUs, from sysfs; where that cannot be read (a container
+/// without /sys, a wrong --sys-root) the ones /proc/stat counts, which are
+/// those online; and CPU 0 only if neither can be read, which is said.
 pub fn possible_cpus(root: &ProcRoot) -> String {
-    root.read_sys("devices/system/cpu/possible")
-        .map(|text| text.trim().to_string())
-        .unwrap_or_else(|_| "0".into())
+    if let Ok(text) = root.read_sys("devices/system/cpu/possible") {
+        return text.trim().to_string();
+    }
+    let online = root.read("stat").ok().map(|text| cpus_in_stat(&text));
+    match online.filter(|list| !list.is_empty()) {
+        Some(list) => list,
+        None => {
+            eprintln!(
+                "timeless-acct: neither {} nor /proc/stat says which CPUs there are; \
+                 exits are heard of only from CPU 0",
+                root.sys_path("devices/system/cpu/possible").display()
+            );
+            "0".into()
+        }
+    }
+}
+
+/// `0,1,2,5`: the CPUs /proc/stat has a line for.
+fn cpus_in_stat(text: &str) -> String {
+    text.lines()
+        .filter_map(|line| {
+            // `cpu ` is all of them together; `cpu3 ` is the fourth.
+            let rest = line.strip_prefix("cpu")?;
+            let digits = &rest[..rest.find(|c: char| !c.is_ascii_digit())?];
+            digits.parse::<u32>().ok()
+        })
+        .map(|cpu| cpu.to_string())
+        .collect::<Vec<_>>()
+        .join(",")
 }
 
 pub fn delay_accounting(root: &ProcRoot) -> bool {
@@ -256,5 +289,16 @@ mod tests {
                        timeless_build_info{name=\"timeless-metrics-api\",version=\"0.8.5\",commit=\"e8a\"} 1\n";
         assert_eq!(build_version(metrics).as_deref(), Some("0.8.5"));
         assert_eq!(build_version("up 1\n"), None);
+    }
+}
+
+#[cfg(test)]
+mod cpu_tests {
+    use super::*;
+
+    #[test]
+    fn without_sysfs_the_cpus_are_the_ones_proc_stat_counts() {
+        let stat = "cpu  1 2 3 4\ncpu0 1 2 3 4\ncpu1 1 2 3 4\ncpu5 1 2 3 4\nintr 7\n";
+        assert_eq!(cpus_in_stat(stat), "0,1,5");
     }
 }
