@@ -8,6 +8,12 @@
 #   sudo dist/install.sh --uninstall   stop and remove; the store is kept
 set -eu
 
+# The unit goes where an administrator's own units do not: what they
+# change goes in a drop-in, `systemctl edit timeless-acct`, and an upgrade
+# leaves it alone.
+unit=/usr/local/lib/systemd/system/timeless-acct.service
+old_unit=/etc/systemd/system/timeless-acct.service
+
 here=$(cd "$(dirname "$0")" && pwd)
 binary=$here/../target/release/timeless-acct
 
@@ -18,11 +24,15 @@ fi
 
 if [ "${1:-}" = --uninstall ]; then
     systemctl disable --now timeless-acct 2>/dev/null || true
-    rm -f /etc/systemd/system/timeless-acct.service /usr/local/bin/timeless-acct
+    rm -f "$unit" "$old_unit" /usr/local/bin/timeless-acct \
+        /etc/sysusers.d/timeless-acct.conf
     systemctl daemon-reload
     echo "timeless-acct is stopped and removed."
     echo "Its store is kept in /var/lib/timeless-acct, and its user and group;"
     echo "remove them with: rm -r /var/lib/timeless-acct; userdel timeless-acct"
+    if [ -d "$old_unit.d" ]; then
+        echo "Its drop-ins are kept in $old_unit.d."
+    fi
     exit 0
 fi
 
@@ -34,7 +44,15 @@ fi
 install -Dm 0755 "$binary" /usr/local/bin/timeless-acct
 install -Dm 0644 "$here/timeless-acct.sysusers" /etc/sysusers.d/timeless-acct.conf
 systemd-sysusers /etc/sysusers.d/timeless-acct.conf
-install -Dm 0644 "$here/timeless-acct.service" /etc/systemd/system/timeless-acct.service
+install -Dm 0644 "$here/timeless-acct.service" "$unit"
+# Before 0.3.0 the unit was put in /etc, where it would hide this one.
+# It may have been edited, as the docs then said to: it is not removed
+# here, but said to be in the way.
+if [ -f "$old_unit" ]; then
+    echo "$old_unit is an older install's unit, and hides the new one in $unit." >&2
+    echo "Put what was changed in it in a drop-in (systemctl edit timeless-acct)," >&2
+    echo "then: sudo rm $old_unit && sudo systemctl daemon-reload && sudo systemctl restart timeless-acct" >&2
+fi
 systemctl daemon-reload
 systemctl enable timeless-acct
 # Started, or restarted on the new binary if it was running.

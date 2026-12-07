@@ -12,7 +12,7 @@ choices it leaves open.
 |---|---|
 | `/usr/local/bin/timeless-acct` | the binary |
 | `/etc/sysusers.d/timeless-acct.conf` | a `timeless-acct` user and group |
-| `/etc/systemd/system/timeless-acct.service` | [the unit](../dist/timeless-acct.service) |
+| `/usr/local/lib/systemd/system/timeless-acct.service` | [the unit](../dist/timeless-acct.service) |
 
 The service runs as the `timeless-acct` user, holding the three
 capabilities it uses and no others, and records into
@@ -31,14 +31,27 @@ journalctl -u timeless-acct             # what it said: what it pruned, what it 
 Stopping flushes what it holds, so nothing is lost but the time it was
 stopped. To upgrade, build again and run `sudo dist/install.sh` again: it
 restarts the service on the new binary. `sudo dist/install.sh --uninstall`
-stops and removes the service and the binary, and keeps the store, the
-user, and the group.
+stops and removes the service, the binary, and the file that makes the
+user, and keeps the store, the user, and the group.
 
 The store holds the command line of every process that ran on the host.
 Whoever can read it can read those: see [Secrets](recorded.md#secrets).
 
-To change what the service does, edit its `ExecStart` with
-`sudo systemctl edit --full timeless-acct`, using the options below.
+To change what the service does, give it another `ExecStart` in a
+drop-in, using the options below. `sudo systemctl edit timeless-acct`
+opens one, in `/etc/systemd/system/timeless-acct.service.d/`, which an
+upgrade leaves as it is:
+
+```ini
+[Service]
+# An empty ExecStart= first: a service has one, and this replaces it.
+ExecStart=
+ExecStart=/usr/local/bin/timeless-acct run --data-dir /var/lib/timeless-acct --store-limit 8G
+```
+
+Before 0.3.0 the unit was installed in `/etc/systemd/system`, where it
+hides the one installed now; `install.sh` says so when it finds one, and
+what to do.
 
 ## By hand
 

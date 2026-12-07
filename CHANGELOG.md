@@ -1,5 +1,80 @@
 # Changes
 
+## 0.3.0
+
+### Upgrading
+
+- **The store is upgraded in place, one way.** The collector now uses
+  timeless-libsql 0.15.0, and on its first start brings the store's
+  tables over to it; compaction then writes chunks an older engine cannot
+  read. A 0.2 binary cannot read the store afterwards, so copy it first
+  if you may want to go back: stop the collector, then
+  `sudo cp -a /var/lib/timeless-acct /var/lib/timeless-acct.0.2` (or
+  your own `~/.local/share/timeless-acct`).
+- **The unit moves** from `/etc/systemd/system` to
+  `/usr/local/lib/systemd/system`, so that what you change goes in a
+  drop-in (`sudo systemctl edit timeless-acct`) and an upgrade leaves it
+  alone. An older install's unit in `/etc` hides the new one;
+  `dist/install.sh` says so and what to do. `--uninstall` now also
+  removes `/etc/sysusers.d/timeless-acct.conf`.
+- **Readers give up their capabilities.** A binary given file
+  capabilities with `setcap` holds them for everyone who runs it; `top`,
+  `exits`, `trees` and `watch` now drop them before they do anything.
+  Better still, grant them only to a copy that only you can run:
+  `timeless-acct check` says how.
+
+### Changed
+
+- A process's memory is what it holds, not the files it has mapped: a
+  new series, `proc_private_bytes` (`RssAnon` + `RssShmem`), is the
+  memory column, the sort, and a selected row's history, and a unit shows
+  its anonymous memory rather than its group's file cache.
+- Over its limit, the store keeps a day of samples while spans, rollups
+  and records give way, and then gives up samples to an hour at most; it
+  never prunes samples the coarsest rollup is not yet made from. A
+  filesystem with less than 128 MiB free counts as over the limit. Before,
+  samples went first, down to their last hour.
+- `watch` can be rewound as far back as exits and jobs are kept (thirty
+  days), not only samples (seven); before the samples, it says that none
+  are kept from then.
+- `watch` costs a third less when idle: the live view reads only what
+  the screen shows, and the store is read again only when it has moved.
+- `m` in `watch` goes to the sample after a row and selects the row
+  there.
+- Readers say which store they read when there is more than one they
+  could have, and an empty answer names the store it came from.
+
+### Fixed
+
+- A process's text (command line, name, the units it made) is shown with
+  what a terminal would act on written out, `\x1b` for an escape: a
+  process could otherwise move the cursor, retitle the terminal, or
+  write to the clipboard of whoever read the store.
+- An exit is matched to the process seen alive after a suspend or a
+  wall-clock step: it kept its command line and unit, and was not
+  written twice with its whole CPU in one interval.
+- A unit that sits empty keeps its account: when something ran in it
+  again, all it had ever used went into one interval (3,150% CPU).
+- Processes ended but not yet reaped are not tracked again after their
+  exit was accounted.
+- taskstats version 15, whose fields the kernel rearranged, is refused
+  with a warning, rather than read wrong.
+- `trees` finds the larger jobs among many small ones, and a closed pipe
+  (`| head`) ends it quietly.
+- Lineage: a process that leaves its group, as a daemon does with
+  `setsid()`, roots the job it starts, whether or not a sweep saw it
+  first.
+- The HTTP sink sends to each plane on its own: one that is down keeps
+  none of the others waiting, it is asked again after a wait that doubles
+  to five minutes, and a body a plane refuses (a 4xx) is dropped rather
+  than sent again forever. What waits is bounded at 64 MiB a plane. A
+  token sent over plain HTTP to another host is warned of.
+- A network filesystem that does not answer no longer stops collection:
+  its fill level is asked for on a thread of its own, with half a second
+  to answer.
+- Maintenance and flushing go on past a step that fails, and say each.
+
+
 ## 0.2.5
 
 - A connection to a socket with `Accept=yes` is named for the socket's

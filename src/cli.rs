@@ -173,7 +173,8 @@ pub struct RunArgs {
     pub trace_retention: String,
 
     /// Local store: what it may hold on disk, as 2G or 500M. Over it, the
-    /// oldest samples go first, then spans, then records; 0 for no limit
+    /// oldest samples older than a day go first, then spans, rollups and
+    /// records, then samples down to an hour; 0 for no limit
     #[cfg(feature = "embedded")]
     #[arg(long, default_value = "2G", value_name = "SIZE")]
     pub store_limit: String,
