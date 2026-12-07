@@ -152,6 +152,10 @@ impl Tracked {
     }
 }
 
+/// How much earlier than it was a process's start can seem: the boot
+/// time it is counted from is in whole seconds.
+const BOOT_ROUNDING: f64 = 1.0;
+
 /// CPU that a process used after it was last sampled and before it exited.
 /// Without it, the last interval of every process would go unaccounted.
 #[derive(Debug, Clone)]
@@ -359,9 +363,13 @@ impl ProcessCollector {
                 }
                 let tracked = self.admit(pid, &stat, now, wall);
                 // Everything a process has used since it started belongs to
-                // this interval if it started within it.
-                let born_this_interval =
-                    previous_wall.is_some_and(|previous| tracked.start_epoch >= previous);
+                // this interval if it started within it. Its start is from
+                // the boot time /proc/stat gives, in whole seconds, and so
+                // up to a second early: one that seems to have started in
+                // the second before the last sweep is one that sweep did not
+                // see, and nothing of it has been counted.
+                let born_this_interval = previous_wall
+                    .is_some_and(|previous| tracked.start_epoch >= previous - BOOT_ROUNDING);
                 let cpu = if born_this_interval {
                     tracked.cpu_seconds()
                 } else {
@@ -1013,6 +1021,40 @@ mod tests {
         assert_eq!(
             value(&second, "procuser_processes", "user", "root"),
             Some(1.0)
+        );
+    }
+
+    #[test]
+    fn a_process_that_seems_born_just_before_the_last_sweep_is_counted_whole() {
+        // The boot time is whole seconds, so a start can seem up to a
+        // second early: this one seems half a second before the last sweep,
+        // which did not see it.
+        let fixture = Fixture::new("process_born_rounded");
+        let mut collector = collector(&fixture, ProcessOptions::default());
+        let start = Instant::now();
+        let wall = BOOT + 1000.0;
+        write(&fixture, &Proc::default());
+        collector.sweep(start, wall, &[], &mut MetricBatch::new(1));
+        write(
+            &fixture,
+            &Proc {
+                pid: 200,
+                comm: "rustc",
+                start_ticks: 99_950,
+                utime: 200,
+                ..Proc::default()
+            },
+        );
+        let mut second = MetricBatch::new(2);
+        collector.sweep(
+            start + Duration::from_secs(10),
+            wall + 10.0,
+            &[],
+            &mut second,
+        );
+        assert_eq!(
+            value(&second, "procgroup_cpu_pct", "comm", "rustc"),
+            Some(20.0)
         );
     }
 

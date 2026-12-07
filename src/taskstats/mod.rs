@@ -256,6 +256,19 @@ struct Partial {
     leader_comm: Option<String>,
     leader_forked: bool,
     updated: f64,
+    /// When the thread group began, in epoch seconds: the same for each
+    /// of its threads, and not for a process that reused its pid.
+    group_start: Option<f64>,
+}
+
+/// How far apart two threads' word of when their group began may be and
+/// still be one group: each is the time it was received less the group's
+/// age, and they are received moments apart.
+const GROUP_START_TOLERANCE: f64 = 1.0;
+
+fn group_start(exit: &TaskExit, at: f64) -> Option<f64> {
+    exit.has_thread_group()
+        .then(|| at - exit.group_elapsed_us as f64 / 1e6)
 }
 
 impl Partial {
@@ -301,8 +314,21 @@ impl Aggregator {
         // Kernels before version 12 do not say which thread group a task
         // belonged to, so each task is accounted as a process of its own.
         let last = !exit.has_thread_group() || exit.is_last_in_group();
+        let start = group_start(exit, at);
+        // What was gathered under this pid is of another process if its
+        // group began at another time: the last record of that one was
+        // lost, and its pid has been given out again.
+        let another = |partial: &Partial| match (partial.group_start, start) {
+            (Some(before), Some(now)) => (before - now).abs() > GROUP_START_TOLERANCE,
+            _ => false,
+        };
+        if self.partial.get(&exit.tgid).is_some_and(another) {
+            self.partial.remove(&exit.tgid);
+        }
         if !last {
-            self.partial.entry(exit.tgid).or_default().add(exit, at);
+            let partial = self.partial.entry(exit.tgid).or_default();
+            partial.group_start = partial.group_start.or(start);
+            partial.add(exit, at);
             return None;
         }
         let mut total = self.partial.remove(&exit.tgid).unwrap_or_default();
@@ -389,6 +415,27 @@ mod tests {
     }
 
     #[test]
+    fn threads_left_by_a_process_whose_last_record_was_lost_are_not_another_s() {
+        let mut aggregator = Aggregator::default();
+        let thread = |pid: u32, elapsed_s: u64, flag: u8| TaskExit {
+            pid,
+            tgid: 700,
+            flag,
+            user_us: 1_000_000,
+            group_elapsed_us: elapsed_s * 1_000_000,
+            ..sample()
+        };
+        // A thread of a process that began at 100; its last record lost.
+        assert!(aggregator.push(&thread(701, 50, 0), 150.0).is_none());
+        // Pid 700 given out again: a process that began at 5000.
+        assert!(aggregator.push(&thread(702, 10, 0), 5010.0).is_none());
+        let exit = aggregator.push(&thread(700, 20, AGROUP), 5020.0).unwrap();
+        assert_eq!(exit.threads, 2, "the old process's thread added in");
+        assert_eq!(exit.user_seconds, 2.0);
+        assert_eq!(aggregator.pending(), 0);
+    }
+
+    #[test]
     fn the_threads_of_a_process_are_added_together() {
         let mut aggregator = Aggregator::default();
         let worker = |pid: u32, comm: &str| TaskExit {
@@ -404,14 +451,15 @@ mod tests {
             group_elapsed_us: 1_000_000,
             ..sample()
         };
+        // Each says the group began at 10.
         assert!(aggregator
-            .push(&worker(501, "tokio-worker"), 10.0)
+            .push(&worker(501, "tokio-worker"), 11.0)
             .is_none());
         assert!(aggregator
             .push(&worker(502, "tokio-worker"), 11.0)
             .is_none());
         // The leader exits, and another thread outlives it.
-        assert!(aggregator.push(&worker(500, "server"), 12.0).is_none());
+        assert!(aggregator.push(&worker(500, "server"), 11.0).is_none());
         assert_eq!(aggregator.pending(), 1);
 
         let last = TaskExit {
