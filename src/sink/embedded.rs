@@ -382,8 +382,12 @@ impl EmbeddedSink {
         }
 
         // The collector compacts on its own schedule (`maintain`); the
-        // table need not take a step of its own at every commit.
+        // table need not take a step of its own at every commit, and the
+        // logs and traces need not compact a second time, inline, in the
+        // write of a flush.
         Self::command(&metrics, METRICS_TABLE, "flush_interval:off")?;
+        Self::command(&logs, LOGS_TABLE, "auto_optimize:off")?;
+        Self::command(&traces, TRACES_TABLE, "auto_optimize:off")?;
 
         Ok(Self {
             metrics,

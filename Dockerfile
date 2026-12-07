@@ -11,6 +11,10 @@ COPY src ./src
 RUN cargo build --release --locked
 
 FROM docker.io/library/debian:trixie-slim
+# The trust store the http sink reaches planes over HTTPS with.
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends ca-certificates \
+    && rm -rf /var/lib/apt/lists/*
 COPY --from=build /src/target/release/timeless-acct /usr/bin/timeless-acct
 LABEL org.opencontainers.image.source="https://github.com/awksedgreep/timeless-acct" \
       org.opencontainers.image.description="System and process accounting history for Linux, in timeless-libsql" \

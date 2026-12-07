@@ -35,7 +35,8 @@ timeless-ext = { git = "https://github.com/awksedgreep/timeless-libsql", rev = "
 ratatui = { version = "0.29", optional = true }
 crossterm = { version = "0.28", optional = true }
 # Blocking by design: a collector on a fixed tick has no use for a runtime.
-ureq = { version = "2", optional = true }
+# The host's trust store, so that planes behind an internal CA are reached.
+ureq = { version = "2", features = ["native-certs"], optional = true }
 
 [profile.release]
 lto = "thin"
