@@ -3,7 +3,8 @@
 Three commands answer from a store without a screen: `top`, the processes
 of a moment; `exits`, the processes that ended; and `trees`, jobs as the
 trees of processes they ran. Like `watch`, they read your own store if
-you have one and the host's otherwise, or the one `--data-dir` names.
+you have one and the host's otherwise, or the one `--data-dir` names; when
+there is more than one, they say which they read.
 
 ```sh
 timeless-acct top --at -15m                     # a quarter of an hour ago

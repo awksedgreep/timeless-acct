@@ -54,25 +54,57 @@ pub fn to_write(given: Option<PathBuf>) -> PathBuf {
 }
 
 /// The store a reader reads: the one it was given, or its user's own if
-/// there is one, or its installed collector's `data` directory, or the host's.
+/// there is one, or its user's collector's `data` directory (where a
+/// collector run as a user service keeps it, see docs/running.md), or the
+/// host's.
+///
+/// Which one is chosen is said on stderr when there is another it could
+/// have been: a user who once ran a collector by hand, and has since
+/// installed the service, would otherwise read the old store and wonder
+/// why nothing new is in it.
 pub fn to_read(given: Option<PathBuf>) -> Result<PathBuf> {
     if let Some(dir) = given {
         return Ok(dir);
     }
-    choose(own(), Path::new(HOST))
+    let (chosen, others) = choose(own(), Path::new(HOST))?;
+    if let Some(note) = passed_over(&chosen, &others) {
+        eprintln!("timeless-acct: {note}");
+    }
+    Ok(chosen)
 }
 
-fn choose(own: Option<PathBuf>, host: &Path) -> Result<PathBuf> {
-    if let Some(own) = own.as_ref().filter(|own| own.join(METRICS_DB).exists()) {
-        return Ok(own.clone());
+/// What to say of the stores that were not chosen, if there are any.
+fn passed_over(chosen: &Path, others: &[PathBuf]) -> Option<String> {
+    if others.is_empty() {
+        return None;
     }
-    if let Some(data) = own.as_ref().map(|own| own.join("data")) {
-        if data.join(METRICS_DB).exists() {
-            return Ok(data);
+    let others: Vec<String> = others.iter().map(|o| o.display().to_string()).collect();
+    Some(format!(
+        "reading {}; there is a store in {} too: `--data-dir` reads it",
+        chosen.display(),
+        others.join(" and ")
+    ))
+}
+
+/// The store to read, and the others there are that it was chosen over.
+fn choose(own: Option<PathBuf>, host: &Path) -> Result<(PathBuf, Vec<PathBuf>)> {
+    let mut found: Vec<PathBuf> = Vec::new();
+    if let Some(own) = &own {
+        for dir in [own.clone(), own.join("data")] {
+            if dir.join(METRICS_DB).exists() {
+                found.push(dir);
+            }
         }
     }
-    match host.join(METRICS_DB).try_exists() {
-        Ok(true) => return Ok(host.to_path_buf()),
+    let host_found = host.join(METRICS_DB).try_exists();
+    if let Ok(true) = host_found {
+        found.push(host.to_path_buf());
+    }
+    if !found.is_empty() {
+        let chosen = found.remove(0);
+        return Ok((chosen, found));
+    }
+    match host_found {
         Err(error) if error.kind() == ErrorKind::PermissionDenied => bail!(
             "the host's store, {}, is for the {GROUP} group to read: \
              `sudo usermod -aG {GROUP} $USER`, then log in again",
@@ -145,16 +177,22 @@ mod tests {
         assert!(error.contains(&*own.to_string_lossy()), "{error}");
 
         std::fs::write(host.join(METRICS_DB), b"").unwrap();
-        assert_eq!(choose(Some(own.clone()), &host).unwrap(), host);
-        assert_eq!(choose(None, &host).unwrap(), host);
+        assert_eq!(choose(Some(own.clone()), &host).unwrap().0, host);
+        assert_eq!(choose(None, &host).unwrap().0, host);
 
         let installed = own.join("data");
         std::fs::create_dir(&installed).unwrap();
         std::fs::write(installed.join(METRICS_DB), b"").unwrap();
-        assert_eq!(choose(Some(own.clone()), &host).unwrap(), installed);
+        assert_eq!(choose(Some(own.clone()), &host).unwrap().0, installed);
 
         std::fs::write(own.join(METRICS_DB), b"").unwrap();
-        assert_eq!(choose(Some(own.clone()), &host).unwrap(), own);
+        let (chosen, others) = choose(Some(own.clone()), &host).unwrap();
+        assert_eq!(chosen, own);
+        // And the others are said to be there.
+        assert_eq!(others, [installed, host]);
+        let note = passed_over(&chosen, &others).unwrap();
+        assert!(note.contains("--data-dir"), "{note}");
+        assert_eq!(passed_over(&chosen, &[]), None);
     }
 
     #[test]

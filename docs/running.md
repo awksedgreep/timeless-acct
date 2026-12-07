@@ -105,8 +105,12 @@ sudo podman exec -it timeless-acct timeless-acct watch
 | a user | `~/.local/share/timeless-acct` |
 
 `watch`, `top`, `exits`, and `trees` read the user's own store if they
-have one, then its `data` subdirectory if it holds a store, and the host's
-otherwise. The user's store is under `$XDG_DATA_HOME` when that is set.
+have one, then its `data` subdirectory if it holds a store (where a
+collector run as a user service, with `--data-dir` pointing there, keeps
+it), and the host's otherwise. When more than one of these holds a store,
+the reader says on stderr which it read and where the others are; an
+empty answer says which store it came from. The user's store is under
+`$XDG_DATA_HOME` when that is set.
 `--data-dir`, or the `TIMELESS_ACCT_DATA` environment variable, names
 another, for writing and for reading:
 

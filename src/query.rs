@@ -137,13 +137,15 @@ pub fn top(args: &TopArgs) -> Result<()> {
     let within = clock::parse_span(&args.within)?;
     let (start, stop) = ((at - within).floor() as i64, at.ceil() as i64);
     let host = args.host.as_deref();
-    let connection = open(&place::to_read(args.data_dir.clone())?, METRICS_DB)?;
+    let dir = place::to_read(args.data_dir.clone())?;
+    let connection = open(&dir, METRICS_DB)?;
 
     let cpu = latest(&connection, "proc_cpu_pct", "proc", host, start, stop)?;
     if cpu.is_empty() {
         bail!(
-            "no process samples between {} and {}.\n\
+            "no process samples in {} between {} and {}.\n\
              Samples become visible when the collector flushes, once a minute by default.",
+            dir.display(),
             clock::format(start as f64),
             clock::format(stop as f64)
         );
@@ -238,7 +240,8 @@ pub fn exits(args: &ExitsArgs) -> Result<()> {
     if until < since {
         bail!("--until is before --since");
     }
-    let connection = open(&place::to_read(args.data_dir.clone())?, LOGS_DB)?;
+    let dir = place::to_read(args.data_dir.clone())?;
+    let connection = open(&dir, LOGS_DB)?;
 
     // The indexed keys are hidden columns of the table; each of these is an
     // index lookup.
@@ -400,6 +403,7 @@ pub fn exits(args: &ExitsArgs) -> Result<()> {
         }
     } else if shown == 0 {
         println!("(none)");
+        eprintln!("timeless-acct: read from {}", dir.display());
     }
     Ok(())
 }
@@ -609,7 +613,8 @@ pub fn trees(args: &TreesArgs) -> Result<()> {
     if until < since {
         bail!("--until is before --since");
     }
-    let connection = open(&place::to_read(args.data_dir.clone())?, TRACES_DB)?;
+    let dir = place::to_read(args.data_dir.clone())?;
+    let connection = open(&dir, TRACES_DB)?;
 
     let jobs: Vec<(Vec<u8>, Vec<Node>)> = latest_jobs(&connection, args, since, until)?
         .into_iter()
@@ -618,6 +623,7 @@ pub fn trees(args: &TreesArgs) -> Result<()> {
 
     if jobs.is_empty() {
         println!("(none)");
+        eprintln!("timeless-acct: read from {}", dir.display());
         // Why there are none: nothing stored in the window yet, or only
         // jobs that the filters leave out.
         let stored: i64 = connection.query_row(
