@@ -52,13 +52,18 @@ Run by a user, the collector records into that user's own store,
 by root, into the host's, `/var/lib/timeless-acct`.
 
 Without privileges it still runs, and misses what they would show: see
-[Privileges](#privileges). To give a binary run by hand all of them:
+[Privileges](#privileges). Capabilities given to a file are held by
+everyone who runs it, so to run by hand with all of them, give them to a
+copy only you can run:
 
 ```sh
-sudo setcap cap_net_admin,cap_sys_ptrace,cap_dac_read_search+ep $(which timeless-acct)
+install -m 0700 target/release/timeless-acct ~/.local/bin/timeless-acct
+sudo setcap cap_net_admin,cap_sys_ptrace,cap_dac_read_search+ep ~/.local/bin/timeless-acct
 ```
 
-A new binary does not keep them, so this is done again after each build.
+Not to one in `/usr/local/bin`: with `CAP_DAC_READ_SEARCH`, anyone who
+can run it can read any file, the host's store among them. A new binary
+does not keep them, so this is done again after each build.
 The collector says at its start what it was refused.
 
 ## In a container
@@ -150,7 +155,10 @@ Without any, the collector still runs. Each capability adds something:
 
 [The unit](../dist/timeless-acct.service) runs the collector as an
 unprivileged user holding exactly those three. A binary run by hand is
-given them with `setcap`: see [by hand](#by-hand).
+given them with `setcap`: see [by hand](#by-hand). Only `run` and `check`
+keep what a binary was given; `watch`, `top`, `exits`, and `trees` give
+it up as they start, and read only what their user may (and so does a
+collector told to read a `/proc` other than the host's).
 
 Exit accounting is offered only to the initial user and PID namespaces: not
 inside a container, and not under `PrivateUsers=`.

@@ -33,6 +33,50 @@ pub fn hostname(root: &ProcRoot) -> String {
         .unwrap_or_else(|| "localhost".into())
 }
 
+/// How to give a binary run by hand what the collector needs, and what
+/// that gives everyone else who can run it.
+fn grant_advice() {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    let Ok(exe) = std::env::current_exe() else {
+        return;
+    };
+    let Ok(meta) = fs::metadata(&exe) else {
+        return;
+    };
+    // SAFETY: getuid cannot fail.
+    let mine = meta.uid() == unsafe { libc::getuid() };
+    let shared = meta.permissions().mode() & 0o011 != 0;
+    if !mine || shared {
+        println!(
+            "{:<28} Capabilities on this binary would be held by everyone who can run",
+            ""
+        );
+        println!(
+            "{:<28} it. For one only you can run, make a copy of your own first:",
+            ""
+        );
+        println!(
+            "{:<28}   install -m 0700 {} ~/.local/bin/timeless-acct",
+            "",
+            exe.display()
+        );
+        println!(
+            "{:<28}   sudo setcap cap_net_admin,cap_sys_ptrace,cap_dac_read_search+ep ~/.local/bin/timeless-acct",
+            ""
+        );
+    } else {
+        println!(
+            "{:<28} To grant them to this binary, which only you can run:",
+            ""
+        );
+        println!(
+            "{:<28}   sudo setcap cap_net_admin,cap_sys_ptrace,cap_dac_read_search+ep {}",
+            "",
+            exe.display()
+        );
+    }
+}
+
 fn line(what: &str, state: &str) {
     println!("{what:<28} {state}");
 }
@@ -60,16 +104,14 @@ pub fn run(args: &CheckArgs) {
                 ""
             );
             println!(
-                "{:<28} shorter than a sweep not at all. Run as root, or grant it:",
+                "{:<28} shorter than a sweep not at all. The service has what it needs",
                 ""
             );
             println!(
-                "{:<28}   sudo setcap cap_net_admin,cap_sys_ptrace,cap_dac_read_search+ep {}",
-                "",
-                std::env::current_exe()
-                    .map(|path| path.display().to_string())
-                    .unwrap_or_else(|_| "timeless-acct".into())
+                "{:<28} (dist/install.sh); see docs/running.md#privileges.",
+                ""
             );
+            grant_advice();
         }
         Err(error) => line("exit accounting", &format!("unavailable: {error}")),
     }

@@ -1,6 +1,7 @@
 //! timeless-acct: system and process accounting history in timeless-libsql.
 
 mod accounting;
+mod caps;
 mod cgroup;
 mod check;
 mod cli;
@@ -63,6 +64,14 @@ fn main() -> ExitCode {
         // SAFETY: before any thread is started; the default disposition.
         unsafe {
             libc::signal(libc::SIGPIPE, libc::SIG_DFL);
+        }
+    }
+    if gives_up_capabilities(&cli.command) {
+        // Before any thread is started: capabilities are a thread's, and
+        // a thread started later has those of the one that started it.
+        if let Err(error) = caps::drop_all() {
+            eprintln!("timeless-acct: could not give up its capabilities: {error}");
+            return ExitCode::FAILURE;
         }
     }
     let result = match cli.command {
@@ -349,6 +358,24 @@ fn once(args: OnceArgs) -> Result<()> {
             spans: &[],
         },
     )
+}
+
+/// Whether a command does without what the binary was granted. Only the
+/// collector, and the check of what it can see, need to see every process;
+/// and a collector told to read a `/proc` or `/sys` of someone's making is
+/// not to read it with privileges.
+fn gives_up_capabilities(command: &Command) -> bool {
+    let elsewhere = |collect: &CollectArgs| {
+        collect.proc_root != std::path::Path::new("/proc")
+            || collect.sys_root != std::path::Path::new("/sys")
+    };
+    match command {
+        Command::Run(args) => elsewhere(&args.collect),
+        Command::Once(args) => elsewhere(&args.collect),
+        Command::Check(_) => false,
+        #[allow(unreachable_patterns)]
+        _ => true,
+    }
 }
 
 fn is_watch(command: &Command) -> bool {
