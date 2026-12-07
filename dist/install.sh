@@ -3,7 +3,8 @@
 # and its unit. The user who ran this through sudo joins the group that
 # may watch it.
 #
-#   cargo build --release
+#   cargo build --release              in a source tree; or, unpacked
+#                                      from a release, as it is
 #   sudo dist/install.sh               install, or upgrade, and start
 #   sudo dist/install.sh --uninstall   stop and remove; the store is kept
 set -eu
@@ -19,7 +20,9 @@ zsh_completion=/usr/local/share/zsh/site-functions/_timeless-acct
 fish_completion=/usr/local/share/fish/vendor_completions.d/timeless-acct.fish
 
 here=$(cd "$(dirname "$0")" && pwd)
-binary=$here/../target/release/timeless-acct
+# A release's, beside dist/; or one built from source.
+binary=$here/../timeless-acct
+[ -x "$binary" ] || binary=$here/../target/release/timeless-acct
 
 if [ "$(id -u)" != 0 ]; then
     echo "as root, please: sudo $0 $*" >&2
@@ -43,7 +46,7 @@ if [ "${1:-}" = --uninstall ]; then
 fi
 
 if [ ! -x "$binary" ]; then
-    echo "no binary at $binary: run cargo build --release first" >&2
+    echo "no binary beside $here or at $binary: run cargo build --release first" >&2
     exit 1
 fi
 

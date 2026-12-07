@@ -92,6 +92,17 @@ $ timeless-acct trees --comm cc1
 
 ## Getting started
 
+From a [release](https://github.com/awksedgreep/timeless-acct/releases),
+for x86_64 or aarch64 Linux with glibc 2.35 or later:
+
+```sh
+tar xzf timeless-acct-*-linux.tar.gz
+cd timeless-acct-*-linux
+sudo dist/install.sh
+```
+
+Or from source:
+
 ```sh
 cargo build --release
 sudo dist/install.sh
@@ -118,7 +129,8 @@ sudo systemctl stop timeless-acct
 sudo systemctl start timeless-acct
 ```
 
-To upgrade, build again and run `sudo dist/install.sh` again.
+To upgrade, unpack the new release, or build again, and run
+`sudo dist/install.sh` again.
 `sudo dist/install.sh --uninstall` removes it, and keeps what it recorded.
 
 ### Without installing it

@@ -1,0 +1,85 @@
+# Build release binaries from a version tag, for x86_64 and aarch64 Linux,
+# and attach them to a draft GitHub release of the tag: each a tarball of
+# the binary, its manual and completions, the unit and installer, and the
+# licenses of what it is built from. Built on Ubuntu 22.04, so that they
+# run on glibc 2.35 and later. Only what passes ci.yml is built.
+name: release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  ci:
+    uses: ./.github/workflows/ci.yml
+
+  build:
+    needs: ci
+    strategy:
+      matrix:
+        include:
+          - arch: x86_64
+            runner: ubuntu-22.04
+          - arch: aarch64
+            runner: ubuntu-22.04-arm
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo build --release --locked
+      - name: Package
+        run: |
+          set -eu
+          version=$(cargo metadata --format-version 1 --no-deps --locked \
+            | python3 -c 'import json,sys; print(json.load(sys.stdin)["packages"][0]["version"])')
+          if [ "${GITHUB_REF_TYPE}" = tag ] && [ "${GITHUB_REF_NAME}" != "v$version" ]; then
+            echo "tag ${GITHUB_REF_NAME} is not the crate's version, $version" >&2
+            exit 1
+          fi
+          name=timeless-acct-$version-${{ matrix.arch }}-linux
+          bin=target/release/timeless-acct
+          mkdir -p "$name/dist" "$name/man" "$name/completions"
+          install -m 0755 "$bin" "$name/"
+          cp dist/install.sh dist/timeless-acct.service dist/timeless-acct.sysusers "$name/dist/"
+          "$bin" manual "$name/man"
+          "$bin" completions bash > "$name/completions/timeless-acct.bash"
+          "$bin" completions zsh > "$name/completions/_timeless-acct"
+          "$bin" completions fish > "$name/completions/timeless-acct.fish"
+          cp LICENSE README.md CHANGELOG.md "$name/"
+          python3 tools/notices.py > "$name/THIRD-PARTY-LICENSES"
+          tar -czf "$name.tar.gz" "$name"
+          sha256sum "$name.tar.gz" > "$name.tar.gz.sha256"
+          echo "name=$name" >> "$GITHUB_ENV"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ env.name }}
+          path: |
+            ${{ env.name }}.tar.gz
+            ${{ env.name }}.tar.gz.sha256
+
+  release:
+    needs: build
+    if: github.ref_type == 'tag'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          merge-multiple: true
+      - name: Draft the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" \
+            --draft --verify-tag --title "$GITHUB_REF_NAME" \
+            --notes "See CHANGELOG.md for what is in $GITHUB_REF_NAME." \
+            timeless-acct-*.tar.gz timeless-acct-*.tar.gz.sha256

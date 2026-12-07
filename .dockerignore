@@ -1,6 +1,7 @@
 target
 docs
 tools
+!tools/notices.py
 tests
 *.db
 *.db-*

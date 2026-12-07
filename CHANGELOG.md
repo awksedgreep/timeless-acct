@@ -59,6 +59,19 @@
 - The http sink trusts the host's certificate store.
 - The engine is pinned to a commit, not its main branch; the crate needs
   Rust 1.88; CI checks every push.
+- Release binaries for x86_64 and aarch64 Linux, each with its manual,
+  completions, unit and installer, and the licenses of what it is built
+  from (`THIRD-PARTY-LICENSES`, also in the image).
+- A manual (`man timeless-acct-exits`), and completions for bash, zsh
+  and fish, which `install.sh` puts in place;
+  `timeless-acct completions <shell>` prints them.
+- The I/O totals by command and by user count the processes that began
+  or ended in the interval, as the CPU totals did.
+- A container or machine running a systemd of its own has its units
+  named within it (`machine-web.scope/sshd.service`), not added into
+  the host's of the same name.
+- Widths are counted in terminal columns: a command line with CJK or
+  emoji is cut where the column ends.
 
 ### Fixed
 
