@@ -251,9 +251,14 @@ pub fn exits(args: &ExitsArgs) -> Result<()> {
         Sql::Integer((since * 1e6) as i64),
         Sql::Integer((until * 1e6) as i64),
     ];
+    let comm = args
+        .comm
+        .as_deref()
+        .map(|comm| crate::accounting::as_recorded(comm).to_string());
+    let status = args.status.as_deref().map(crate::accounting::as_status);
     for (column, wanted) in [
-        ("service", &args.comm),
-        ("status", &args.status),
+        ("service", &comm),
+        ("status", &status),
         ("host", &args.host),
     ] {
         if let Some(wanted) = wanted {
@@ -326,7 +331,7 @@ pub fn exits(args: &ExitsArgs) -> Result<()> {
             total.peak_rss = total.peak_rss.max(number("peak_rss_bytes") as u64);
             total.read += number("io_read_bytes") as u64;
             total.write += number("io_write_bytes") as u64;
-            if text("status") != "0" && text("status") != "unknown" {
+            if crate::accounting::is_failure(text("status")) {
                 total.failed += 1;
             }
             continue;
@@ -579,7 +584,11 @@ pub(crate) fn latest_jobs(
     };
     let service = args.unit.as_ref().map(|unit| format!("{host}/{unit}"));
     let mut having = Vec::new();
-    for (column, wanted) in [("name", &args.comm), ("service", &service)] {
+    let comm = args
+        .comm
+        .as_deref()
+        .map(|comm| crate::accounting::as_recorded(comm).to_string());
+    for (column, wanted) in [("name", &comm), ("service", &service)] {
         if let Some(wanted) = wanted {
             values.push(Sql::Text(wanted.clone()));
             having.push(format!("MAX({column} = ?{})", values.len()));

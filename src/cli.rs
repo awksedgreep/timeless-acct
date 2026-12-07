@@ -348,7 +348,8 @@ pub struct ExitsArgs {
     #[arg(long, value_name = "NAME")]
     pub comm: Option<String>,
 
-    /// Only this ending: an exit code, or a signal name such as SIGSEGV
+    /// Only this ending: an exit code, or a signal such as SIGSEGV, segv,
+    /// or SIG11
     #[arg(long)]
     pub status: Option<String>,
 

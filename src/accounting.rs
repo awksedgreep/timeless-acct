@@ -84,6 +84,45 @@ impl Ending {
     }
 }
 
+/// Whether a record's status is a failure: anything but a clean exit, an
+/// unknown ending, and a writer whose reader had gone.
+pub fn is_failure(status: &str) -> bool {
+    !matches!(status, "0" | "unknown" | "" | "SIGPIPE")
+}
+
+/// The longest command name the kernel keeps: `TASK_COMM_LEN` less its
+/// terminating zero. A longer name is recorded cut to this.
+pub const COMM_LEN: usize = 15;
+
+/// A command name as the kernel would have recorded it.
+pub fn as_recorded(comm: &str) -> &str {
+    let mut end = comm.len().min(COMM_LEN);
+    while !comm.is_char_boundary(end) {
+        end -= 1;
+    }
+    &comm[..end]
+}
+
+/// A status as it is recorded, from one typed: `1`, `SIGSEGV`, `segv`,
+/// `sigsegv`, or a signal's number as `SIG11`.
+pub fn as_status(typed: &str) -> String {
+    let typed = typed.trim();
+    if typed.bytes().all(|b| b.is_ascii_digit()) || typed.eq_ignore_ascii_case("unknown") {
+        return typed.to_ascii_lowercase();
+    }
+    let upper = typed.to_ascii_uppercase();
+    let name = if upper.starts_with("SIG") {
+        upper
+    } else {
+        format!("SIG{upper}")
+    };
+    // SIG11 is the eleventh: the name it is recorded as.
+    match name[3..].parse::<u8>() {
+        Ok(number) => signal_name(number),
+        Err(_) => name,
+    }
+}
+
 /// Signal names as numbered on x86-64 and aarch64.
 pub fn signal_name(signal: u8) -> String {
     const NAMES: [&str; 31] = [
@@ -437,6 +476,9 @@ pub fn span_of(record: &Event, identity: &Identity) -> Span {
     let (ok, ending) = match text("status") {
         "unknown" | "" => (None, String::new()),
         "0" => (Some(true), String::new()),
+        // A writer whose reader has gone, as `yes | head` leaves it: what
+        // it was asked for was had.
+        "SIGPIPE" => (Some(true), "killed by SIGPIPE".to_string()),
         code if code.bytes().all(|b| b.is_ascii_digit()) => (Some(false), format!("exited {code}")),
         signal => (Some(false), format!("killed by {signal}")),
     };
@@ -467,6 +509,21 @@ pub fn span_of(record: &Event, identity: &Identity) -> Span {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn what_is_typed_is_matched_as_it_is_recorded() {
+        assert_eq!(as_recorded("systemd-journald"), "systemd-journal");
+        assert_eq!(as_recorded("make"), "make");
+        // Not cut through a character.
+        assert_eq!(as_recorded("ééééééééé"), "ééééééé");
+        for typed in ["SIGSEGV", "sigsegv", "segv", "Segv", "SIG11", "sig11"] {
+            assert_eq!(as_status(typed), "SIGSEGV", "{typed}");
+        }
+        assert_eq!(as_status("1"), "1");
+        assert_eq!(as_status("Unknown"), "unknown");
+        assert!(is_failure("1") && is_failure("SIGSEGV"));
+        assert!(!is_failure("0") && !is_failure("SIGPIPE") && !is_failure("unknown"));
+    }
     use crate::lineage::{Lineage, Seen};
     use crate::taskstats::record::AXSIG;
 
@@ -536,6 +593,16 @@ mod tests {
         };
         // In no unit, it is the host's and no unit's.
         assert_eq!(of(0, 0), ("ok", "host-a/-".to_string(), String::new()));
+        // A writer whose reader went is not a failure, and says how it
+        // ended.
+        assert_eq!(
+            of(13, AXSIG),
+            (
+                "ok",
+                "host-a/-".to_string(),
+                "killed by SIGPIPE".to_string()
+            )
+        );
         assert_eq!(
             of(0x80 | 11, AXSIG | ACORE),
             (
