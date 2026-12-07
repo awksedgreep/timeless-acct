@@ -1,17 +1,32 @@
 //! Wall-clock times, as people write them and as the store keeps them.
 
-use anyhow::{bail, Result};
+use anyhow::{anyhow, bail, Result};
 
 /// A moment, in epoch seconds, from what was typed:
 ///
 /// - `now`
 /// - a distance back from now: `-90s`, `-15m`, `-2h`, `-1d`
-/// - a local time today: `14:30`, `14:30:05`
+/// - a local time of day: `14:30`, `14:30:05`; the last one there was, so
+///   `23:00` just after midnight is yesterday's
 /// - a local date and time: `2026-09-29 14:30`, `2026-09-29T14:30:05`
+/// - a date and time elsewhere: `2026-09-29T14:30Z`, `2026-09-29 14:30+02:00`
 /// - a local date, meaning its first moment: `2026-09-29`
 /// - epoch seconds: `1790000000`
 pub fn parse(text: &str, now: f64) -> Result<f64> {
     let text = text.trim();
+    read(text, now).map_err(|error| {
+        anyhow!(
+            "{text:?} is not a time: {error}. Expected now, -15m, 14:30, \
+             2026-09-29 14:30, 2026-09-29T14:30Z, or epoch seconds"
+        )
+    })
+}
+
+/// Epoch seconds before this are not taken as epoch seconds: `1430` is a
+/// time of day written without its colon, and not a moment in 1970.
+const EPOCH_FROM: f64 = 1e9;
+
+fn read(text: &str, now: f64) -> Result<f64> {
     if text.eq_ignore_ascii_case("now") {
         return Ok(now);
     }
@@ -21,7 +36,10 @@ pub fn parse(text: &str, now: f64) -> Result<f64> {
     if !text.is_empty() && text.chars().all(|c| c.is_ascii_digit()) {
         let epoch: f64 = text.parse()?;
         if !epoch.is_finite() {
-            bail!("{text:?} is not a time: out of range");
+            bail!("out of range");
+        }
+        if epoch < EPOCH_FROM {
+            bail!("too early to be epoch seconds; a time of day has a colon");
         }
         return Ok(epoch);
     }
@@ -31,46 +49,110 @@ pub fn parse(text: &str, now: f64) -> Result<f64> {
         None if text.contains(':') => (None, Some(text)),
         None => (Some(text), None),
     };
+    // An offset from UTC after the time: `Z`, `+02:00`, `-0500`.
+    let (time, offset) = match time {
+        Some(time) => {
+            let (time, offset) = split_offset(time)?;
+            (Some(time), offset)
+        }
+        None => (None, None),
+    };
+    if offset.is_some() && date.is_none() {
+        bail!("a time with an offset needs its date");
+    }
 
     let mut tm = local(now);
     if let Some(date) = date {
         let parts: Vec<&str> = date.split('-').collect();
         let [year, month, day] = parts[..] else {
-            bail!("{text:?} is not a time: expected a date as YYYY-MM-DD");
+            bail!("a date is YYYY-MM-DD");
         };
-        let month: i32 = month.parse()?;
-        let day: i32 = day.parse()?;
+        let number = |part: &str| {
+            part.parse::<i32>()
+                .map_err(|_| anyhow!("a date is YYYY-MM-DD"))
+        };
+        let (year, month, day) = (number(year)?, number(month)?, number(day)?);
         if !(1..=12).contains(&month) || !(1..=31).contains(&day) {
-            bail!("{text:?} is not a date: expected YYYY-MM-DD");
+            bail!("no such date");
         }
-        tm.tm_year = year.parse::<i32>()? - 1900;
+        tm.tm_year = year - 1900;
         tm.tm_mon = month - 1;
         tm.tm_mday = day;
     }
     let (mut hour, mut minute, mut second) = (0, 0, 0);
     if let Some(time) = time {
         let parts: Vec<&str> = time.split(':').collect();
+        let number = |part: &str| {
+            part.parse::<i32>()
+                .map_err(|_| anyhow!("a time is HH:MM or HH:MM:SS"))
+        };
         match parts[..] {
-            [h, m] => (hour, minute) = (h.parse()?, m.parse()?),
-            [h, m, s] => (hour, minute, second) = (h.parse()?, m.parse()?, s.parse()?),
-            _ => bail!("{text:?} is not a time: expected HH:MM or HH:MM:SS"),
+            [h, m] => (hour, minute) = (number(h)?, number(m)?),
+            [h, m, s] => (hour, minute, second) = (number(h)?, number(m)?, number(s)?),
+            _ => bail!("a time is HH:MM or HH:MM:SS"),
         }
     }
     if !(0..24).contains(&hour) || !(0..60).contains(&minute) || !(0..61).contains(&second) {
-        bail!("{text:?} is not a time of day");
+        bail!("no such time of day");
     }
     tm.tm_hour = hour;
     tm.tm_min = minute;
     tm.tm_sec = second;
-    // Let the C library work out whether daylight saving applies then.
-    tm.tm_isdst = -1;
 
-    // SAFETY: mktime reads and normalizes the struct it is given.
-    let epoch = unsafe { libc::mktime(&mut tm) };
-    if epoch == -1 {
-        bail!("{text:?} is not a time this system can represent");
+    let epoch = match offset {
+        Some(offset) => {
+            // SAFETY: timegm reads and normalizes the struct it is given.
+            let utc = unsafe { libc::timegm(&mut tm) };
+            if utc == -1 {
+                bail!("not one this system can represent");
+            }
+            utc as f64 - offset
+        }
+        None => {
+            // Let the C library work out whether daylight saving applies
+            // then.
+            tm.tm_isdst = -1;
+            // SAFETY: mktime reads and normalizes the struct it is given.
+            let epoch = unsafe { libc::mktime(&mut tm) };
+            if epoch == -1 {
+                bail!("not one this system can represent");
+            }
+            epoch as f64
+        }
+    };
+    // A time of day alone is the last one there was.
+    if date.is_none() && epoch > now {
+        let mut tm = local(epoch);
+        tm.tm_mday -= 1;
+        tm.tm_isdst = -1;
+        // SAFETY: as above.
+        let yesterday = unsafe { libc::mktime(&mut tm) };
+        return Ok(yesterday as f64);
     }
-    Ok(epoch as f64)
+    Ok(epoch)
+}
+
+/// A time, and the seconds east of UTC its offset says, if it has one.
+fn split_offset(time: &str) -> Result<(&str, Option<f64>)> {
+    if let Some(time) = time.strip_suffix(['Z', 'z']) {
+        return Ok((time, Some(0.0)));
+    }
+    let Some(at) = time.rfind(['+', '-']) else {
+        return Ok((time, None));
+    };
+    let (time, offset) = time.split_at(at);
+    let sign = if offset.starts_with('-') { -1.0 } else { 1.0 };
+    let digits: String = offset[1..].chars().filter(|c| *c != ':').collect();
+    let (hours, minutes) = match digits.len() {
+        2 => (&digits[..], "0"),
+        4 => (&digits[..2], &digits[2..]),
+        _ => bail!("an offset is +HH:MM, +HHMM, or Z"),
+    };
+    let (hours, minutes): (f64, f64) = match (hours.parse(), minutes.parse()) {
+        (Ok(h), Ok(m)) if h <= 14.0 && m < 60.0 => (h, m),
+        _ => bail!("an offset is +HH:MM, +HHMM, or Z"),
+    };
+    Ok((time, Some(sign * (hours * 3600.0 + minutes * 60.0))))
 }
 
 /// A length of time: `90s`, `15m`, `2h`, `1d`, or bare seconds.
@@ -180,12 +262,37 @@ mod tests {
     }
 
     #[test]
-    fn a_time_of_day_is_today() {
-        let today = &format(NOW)[..10];
-        assert_eq!(
-            format(parse("14:30", NOW).unwrap()),
-            format!("{today} 14:30:00")
+    fn a_time_of_day_is_the_last_there_was() {
+        // A minute ago: today's. A minute from now: yesterday's.
+        let earlier = &format(NOW - 60.0);
+        let later = &format(NOW + 60.0);
+        let back = parse(&earlier[11..16], NOW).unwrap();
+        assert_eq!(&format(back)[..16], &earlier[..16]);
+        let back = parse(&later[11..16], NOW).unwrap();
+        assert!(back < NOW && NOW - back < 86_400.0, "{}", format(back));
+        assert_eq!(&format(back)[11..16], &later[11..16]);
+    }
+
+    #[test]
+    fn a_time_with_an_offset_is_that_time_wherever_this_is() {
+        // 2026-09-29 12:00:00 UTC.
+        let noon = 1_790_683_200.0;
+        assert_eq!(parse("2026-09-29T12:00Z", NOW).unwrap(), noon);
+        assert_eq!(parse("2026-09-29 12:00:00z", NOW).unwrap(), noon);
+        assert_eq!(parse("2026-09-29T14:00+02:00", NOW).unwrap(), noon);
+        assert_eq!(parse("2026-09-29T07:00-0500", NOW).unwrap(), noon);
+        assert_eq!(parse("2026-09-29T17:30+05:30", NOW).unwrap(), noon);
+    }
+
+    #[test]
+    fn a_refusal_says_what_was_typed_and_what_would_do() {
+        let error = parse("1430", NOW).unwrap_err().to_string();
+        assert!(
+            error.contains("\"1430\"") && error.contains("colon"),
+            "{error}"
         );
+        let error = parse("14:3x", NOW).unwrap_err().to_string();
+        assert!(error.contains("HH:MM") && error.contains("-15m"), "{error}");
     }
 
     #[test]

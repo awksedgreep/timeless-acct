@@ -33,7 +33,10 @@ That is ten minutes of one workstation: 8,324 processes ended, and most of
 them lived for a few milliseconds.
 
 Times are `now`, a distance back (`-90s`, `-15m`, `-2h`, `-1d`), a local
-time today (`14:30`), a local date and time, or epoch seconds.
+time of day (`14:30`, the last there was: `23:00` just after midnight is
+yesterday's), a local date and time (`2026-09-29 14:30`), one with an
+offset from UTC (`2026-09-29T14:30Z`, `2026-09-29T14:30+02:00`), or epoch
+seconds.
 
 These read what has been flushed. A running collector holds up to a minute
 of samples in memory that are not visible yet.

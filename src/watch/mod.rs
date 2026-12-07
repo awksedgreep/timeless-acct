@@ -171,7 +171,7 @@ impl Watch {
         let now = epoch_now();
         let at = match args.at.as_str() {
             "now" => None,
-            text => Some(clock::parse(text, now)?),
+            text => Some(clock::parse(text, now).context("--at")?),
         };
         let mut state = State::new(at, SPACING);
         state.tab = match args.view {

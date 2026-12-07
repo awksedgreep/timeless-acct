@@ -133,8 +133,8 @@ fn single(
 
 pub fn top(args: &TopArgs) -> Result<()> {
     let now = epoch_now();
-    let at = clock::parse(&args.at, now)?;
-    let within = clock::parse_span(&args.within)?;
+    let at = clock::parse(&args.at, now).context("--at")?;
+    let within = clock::parse_span(&args.within).context("--within")?;
     let (start, stop) = ((at - within).floor() as i64, at.ceil() as i64);
     let host = args.host.as_deref();
     let dir = place::to_read(args.data_dir.clone())?;
@@ -235,8 +235,8 @@ pub fn top(args: &TopArgs) -> Result<()> {
 
 pub fn exits(args: &ExitsArgs) -> Result<()> {
     let now = epoch_now();
-    let since = clock::parse(&args.since, now)?;
-    let until = clock::parse(&args.until, now)?;
+    let since = clock::parse(&args.since, now).context("--since")?;
+    let until = clock::parse(&args.until, now).context("--until")?;
     if until < since {
         bail!("--until is before --since");
     }
@@ -608,8 +608,8 @@ pub(crate) fn latest_jobs(
 
 pub fn trees(args: &TreesArgs) -> Result<()> {
     let now = epoch_now();
-    let since = clock::parse(&args.since, now)?;
-    let until = clock::parse(&args.until, now)?;
+    let since = clock::parse(&args.since, now).context("--since")?;
+    let until = clock::parse(&args.until, now).context("--until")?;
     if until < since {
         bail!("--until is before --since");
     }
