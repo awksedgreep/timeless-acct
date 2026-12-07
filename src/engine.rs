@@ -108,23 +108,42 @@ impl Sources<'_> {
     /// From what knew the process longest to what knows it least. The
     /// last is the process itself: alive, and not yet seen by a sweep or
     /// heard of by an exec, as a subshell is that is still running.
+    ///
+    /// Which group a process is in is what it is now, where it is still
+    /// there to ask: a daemon leaves its group without an exec to say so,
+    /// and what knew it longest knew its group as it was.
     fn find(&self, pid: u32) -> Option<Seen> {
-        if let Some(tracked) = self.processes.and_then(|c| c.get(pid)) {
-            return Some(seen_tracked(tracked));
+        let known = self
+            .processes
+            .and_then(|c| c.get(pid))
+            .or_else(|| self.unexplained.iter().find(|t| t.pid == pid))
+            .map(seen_tracked)
+            .or_else(|| self.described.get(&pid).map(seen_exec))
+            .or_else(|| {
+                self.ending.get(&pid).and_then(|candidates| {
+                    candidates
+                        .iter()
+                        .max_by(|a, b| a.start_epoch.total_cmp(&b.start_epoch))
+                        .copied()
+                })
+            });
+        let alive = self.alive(pid);
+        match (known, alive) {
+            (Some(known), Some(alive))
+                if (known.start_epoch - alive.start_epoch).abs() <= START_TOLERANCE =>
+            {
+                Some(Seen {
+                    pgid: alive.pgid,
+                    ..known
+                })
+            }
+            (Some(known), _) => Some(known),
+            (None, alive) => alive,
         }
-        if let Some(tracked) = self.unexplained.iter().find(|t| t.pid == pid) {
-            return Some(seen_tracked(tracked));
-        }
-        if let Some(exec) = self.described.get(&pid) {
-            return Some(seen_exec(exec));
-        }
-        if let Some(seen) = self.ending.get(&pid).and_then(|candidates| {
-            candidates
-                .iter()
-                .max_by(|a, b| a.start_epoch.total_cmp(&b.start_epoch))
-        }) {
-            return Some(*seen);
-        }
+    }
+
+    /// The process as the kernel has it now, if it is there.
+    fn alive(&self, pid: u32) -> Option<Seen> {
         let mut buf = String::new();
         self.root.read_pid(pid, "stat", &mut buf).ok()?;
         let stat = parse_pid_stat(&buf)?;
@@ -441,11 +460,9 @@ impl Engine {
         let mut seen = Vec::new();
         for mut exec in listener.drain() {
             seen.push(seen_exec(&exec));
-            let tracked = self
-                .parts
-                .processes
-                .as_mut()
-                .is_some_and(|c| c.note_exec(exec.pid, exec.start_ticks, &exec.described));
+            let tracked = self.parts.processes.as_mut().is_some_and(|c| {
+                c.note_exec(exec.pid, exec.start_ticks, exec.pgid, &exec.described)
+            });
             if tracked {
                 continue;
             }
@@ -1038,6 +1055,58 @@ mod tests {
         let parent = engine.identity_of(900, BOOT + 60.0).unwrap();
         assert_eq!(child.parent_span_id, Some(parent.span_id));
         assert_eq!(child.trace_id, parent.trace_id);
+    }
+
+    #[test]
+    fn a_daemon_seen_by_a_sweep_that_detaches_roots_its_workers() {
+        let fixture = Fixture::new("engine_daemon");
+        let stat = |pid: u32, ppid: u32, pgid: u32, ticks: u32| {
+            fixture.proc_file(
+                &format!("{pid}/stat"),
+                &format!(
+                    "{pid} (d) S {ppid} {pgid} {pgid} 0 -1 0 0 0 0 0 5 1 0 0 20 0 1 0 {ticks} 1000 10 0\n"
+                ),
+            );
+            fixture.proc_file(&format!("{pid}/status"), "Uid:\t0\t0\t0\t0\n");
+            fixture.proc_file(&format!("{pid}/cgroup"), "0::/system.slice/d.service\n");
+        };
+        // A starter, and the daemon it started, in the starter's group,
+        // both seen by a sweep.
+        stat(100, 1, 100, 100);
+        stat(200, 100, 100, 200);
+        let mut engine = engine(&fixture, true);
+        let ending = HashMap::new();
+        engine.place(
+            Seen {
+                pid: 200,
+                start_epoch: BOOT + 2.0,
+                pgid: Some(100),
+                parent: Some(100),
+            },
+            BOOT + 50.0,
+            &ending,
+        );
+        let before = engine.identity_of(200, BOOT + 2.0).unwrap();
+
+        // It calls setsid() and forks a worker before the next sweep: only
+        // /proc says it moved.
+        stat(200, 100, 200, 200);
+        engine.place(
+            Seen {
+                pid: 201,
+                start_epoch: BOOT + 60.0,
+                pgid: Some(200),
+                parent: Some(200),
+            },
+            BOOT + 60.0,
+            &ending,
+        );
+        let daemon = engine.identity_of(200, BOOT + 2.0).unwrap();
+        let worker = engine.identity_of(201, BOOT + 60.0).unwrap();
+        assert_eq!(daemon.span_id, before.span_id);
+        assert_ne!(daemon.trace_id, before.trace_id, "not moved to its own job");
+        assert_eq!(worker.trace_id, daemon.trace_id);
+        assert_eq!(worker.parent_span_id, Some(daemon.span_id));
     }
 
     #[test]

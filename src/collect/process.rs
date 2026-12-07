@@ -275,7 +275,13 @@ impl ProcessCollector {
     /// A tracked process called exec: it is the same process, and what it
     /// is running has changed. Returns false if the process is not
     /// tracked, which leaves the caller to remember the exec itself.
-    pub fn note_exec(&mut self, pid: u32, start_ticks: u64, described: &Described) -> bool {
+    pub fn note_exec(
+        &mut self,
+        pid: u32,
+        start_ticks: u64,
+        pgid: u32,
+        described: &Described,
+    ) -> bool {
         let Some(tracked) = self
             .tracked
             .get_mut(&pid)
@@ -291,6 +297,9 @@ impl ProcessCollector {
         }
         tracked.cmdline.clone_from(&described.cmdline);
         tracked.exe.clone_from(&described.exe);
+        // A process that left its group and then ran something, as setsid
+        // does, is in its own now.
+        tracked.pgid = pgid;
         if tracked.cgroup != described.cgroup {
             tracked.cgroup.clone_from(&described.cgroup);
             tracked.unit = unit_of(&described.cgroup, &mut self.users, &self.containers);
@@ -452,6 +461,8 @@ impl ProcessCollector {
                 None => stat.rss_pages * self.units.page_bytes,
             };
             tracked.ppid = stat.ppid;
+            // A daemon that detaches leaves its group without an exec.
+            tracked.pgid = stat.pgrp;
             tracked.threads = stat.threads;
             tracked.rss_bytes = rss_bytes;
             tracked.peak_rss_bytes = tracked.peak_rss_bytes.max(rss_bytes);
@@ -1377,16 +1388,16 @@ mod tests {
             cgroup: "/system.slice/postgresql.service".into(),
         };
         // A different start time is a different process with the same pid.
-        assert!(!collector.note_exec(100, 77, &described));
-        assert!(!collector.note_exec(555, 0, &described));
-        assert!(collector.note_exec(100, 0, &described));
+        assert!(!collector.note_exec(100, 77, 100, &described));
+        assert!(!collector.note_exec(555, 0, 555, &described));
+        assert!(collector.note_exec(100, 0, 100, &described));
 
         // A second exec does not change what it started as.
         let again = Described {
             cmdline: "postgres: checkpointer".into(),
             ..described.clone()
         };
-        assert!(collector.note_exec(100, 0, &again));
+        assert!(collector.note_exec(100, 0, 100, &again));
 
         let tracked = collector.forget(100).unwrap();
         assert_eq!(tracked.started_as, "/usr/bin/worker --flag");
