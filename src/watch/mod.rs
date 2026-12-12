@@ -5,6 +5,7 @@
 //! the screen as it happens. Every other moment is read from the store.
 
 mod data;
+mod feed;
 mod running;
 mod state;
 mod store;
@@ -39,6 +40,7 @@ use crate::sink::embedded::release_freed_memory;
 use crate::taskstats::epoch_now;
 
 use data::{Sampled, Snapshot, Source};
+pub use feed::feed;
 use state::{Changed, State, Tab};
 use store::{Reach, Store, SPACING};
 use view::{draw, history_of, Detail};
@@ -130,6 +132,61 @@ impl Live {
         }
         Snapshot::read(wall, &mut Sampled::new(&batch))
     }
+
+    /// Now, for who looks every `refresh`. Back from the past, rates over
+    /// the time away would be an average of it: it is read twice.
+    fn now(&mut self, refresh: Duration) -> Snapshot {
+        let stale = STALE.max(refresh * 2);
+        if self.read_at.is_none_or(|at| at.elapsed() > stale) {
+            self.read();
+            std::thread::sleep(Duration::from_millis(500));
+        }
+        self.read()
+    }
+}
+
+/// The store's pace around a moment: the smallest step in time, which is
+/// from one of its samples to the next; and how far before the moment a
+/// series may have its last sample and be there, which is the few samples
+/// before it: of a store sampled every second as of one sampled every
+/// minute.
+fn pace(store: &Store, until: f64) -> (f64, f64) {
+    let (finest, coarsest) = match store.spacing(until) {
+        (Some(a), Some(b)) => (a.min(b), a.max(b)),
+        (a, b) => {
+            let only = a.or(b).unwrap_or(SPACING);
+            (only, only)
+        }
+    };
+    (finest.max(1.0), WITHIN * coarsest.max(1.0))
+}
+
+/// The stretch of `span` seconds a timeline shows: up to now, if the
+/// moment looked at is within the stretch before now; and around the
+/// moment, if it is further back than that. `last` is the last moment
+/// stored.
+fn stretch(at: Option<f64>, now: f64, last: f64, span: f64) -> (f64, f64) {
+    let to = match at {
+        Some(at) if at < last - span => (at + span / 2.0).min(last),
+        Some(_) => last,
+        None => now,
+    };
+    // It is drawn a column to so many seconds; a stretch that has moved by
+    // less than a column is the same stretch.
+    let column = span / 100.0;
+    let to = (to / column).ceil() * column;
+    (to - span, to)
+}
+
+/// How long a job may run, as the collector writing the store last said;
+/// a store from before it said is the default's.
+fn job_age(store: &Store, last: f64) -> Option<f64> {
+    store
+        .at(last, 3600.0)
+        .series("acct_trace_max_age_seconds")
+        .first()
+        .map(|(_, age)| *age)
+        .filter(|age| *age > 0.0)
 }
 
 /// Everything the screen shows, and where it is read from.
@@ -238,14 +295,8 @@ impl Watch {
         let reached = self.store.range();
         self.detail.range = reached.map(store::Reached::bounds);
         if let Some(last) = reached.map(|r| r.last) {
-            // As the collector last said; a store from before it said is
-            // the default's.
-            let said = self
-                .store
-                .at(last, 3600.0)
-                .series("acct_trace_max_age_seconds");
-            if let Some((_, age)) = said.first().filter(|(_, age)| *age > 0.0) {
-                self.job_age = *age;
+            if let Some(age) = job_age(&self.store, last) {
+                self.job_age = age;
             }
         }
         self.detail.samples_from = reached.map(|r| r.samples_from);
@@ -264,16 +315,7 @@ impl Watch {
         let mut error = None;
         self.shown_live = self.state.at.is_none();
         self.snapshot = match self.state.at {
-            None => {
-                let stale = STALE.max(self.refresh * 2);
-                if self.live.read_at.is_none_or(|at| at.elapsed() > stale) {
-                    // Back from the past: rates over the time away would
-                    // be an average of it.
-                    self.live.read();
-                    std::thread::sleep(Duration::from_millis(500));
-                }
-                self.live.read()
-            }
+            None => self.live.now(self.refresh),
             Some(at) => {
                 let mut source = self.store.at(at, self.within);
                 let snapshot = Snapshot::read(at, &mut source);
@@ -287,27 +329,14 @@ impl Watch {
         }
     }
 
-    /// Keep the store's pace. A step in time is from one of its samples to
-    /// the next, and a series is there at a moment if it has a sample in
-    /// the few before it: of a store sampled every second as of one
-    /// sampled every minute.
+    /// Keep the store's pace.
     fn pace(&mut self) {
         let until = self
             .state
             .at
             .or(self.detail.range.map(|(_, last)| last))
             .unwrap_or(self.detail.now);
-        let (system, processes) = self.store.spacing(until);
-        let finest = match (system, processes) {
-            (Some(a), Some(b)) => a.min(b),
-            (a, b) => a.or(b).unwrap_or(SPACING),
-        };
-        let coarsest = match (system, processes) {
-            (Some(a), Some(b)) => a.max(b),
-            (a, b) => a.or(b).unwrap_or(SPACING),
-        };
-        self.state.step = finest.max(1.0);
-        self.within = WITHIN * coarsest.max(1.0);
+        (self.state.step, self.within) = pace(&self.store, until);
     }
 
     /// Read the timeline: how busy the host was, and what went wrong,
@@ -315,18 +344,7 @@ impl Watch {
     fn read_timeline(&mut self) {
         let span = self.state.window();
         let last = self.detail.range.map_or(self.detail.now, |(_, last)| last);
-        // Up to now, if the moment is within the stretch before now; and
-        // around the moment, if it is further back than that.
-        let to = match self.state.at {
-            Some(at) if at < last - span => (at + span / 2.0).min(last),
-            Some(_) => last,
-            None => self.detail.now,
-        };
-        // A stretch is drawn a column to so many seconds; a stretch that
-        // has moved by less than a column is the same stretch.
-        let column = span / 100.0;
-        let to = (to / column).ceil() * column;
-        let window = (to - span, to);
+        let window = stretch(self.state.at, self.detail.now, last, span);
         // The same stretch of a store that has not moved since is the
         // same timeline.
         let fresh = self.timeline_read.is_some_and(|(_, read)| read == window);

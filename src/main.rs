@@ -89,6 +89,8 @@ fn main() -> ExitCode {
         Command::Trees(args) => query::trees(&args),
         #[cfg(feature = "watch")]
         Command::Watch(args) => watch::watch(&args),
+        #[cfg(feature = "watch")]
+        Command::Feed(args) => watch::feed(&args),
         Command::Completions { shell } => {
             let mut command = <Cli as clap::CommandFactory>::command();
             clap_complete::generate(shell, &mut command, "timeless-acct", &mut std::io::stdout());

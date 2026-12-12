@@ -39,6 +39,10 @@ pub enum Command {
     /// holds
     #[cfg(feature = "watch")]
     Watch(WatchArgs),
+    /// What `watch` shows, as JSON, for a program that draws it: a line for
+    /// each reading, and a line on standard input for what to look at
+    #[cfg(feature = "watch")]
+    Feed(FeedArgs),
     /// Print a shell's completions for this command:
     /// `timeless-acct completions bash > /etc/bash_completion.d/timeless-acct`
     Completions {
@@ -492,6 +496,32 @@ pub struct WatchArgs {
     /// Draw the screen once, as text of this size, and leave
     #[arg(long, value_name = "WIDTHxHEIGHT", num_args = 0..=1, default_missing_value = "120x40")]
     pub print: Option<String>,
+}
+
+#[cfg(feature = "watch")]
+#[derive(Args)]
+pub struct FeedArgs {
+    /// The store's directory. Unless told, the user's own if there is
+    /// one, or the host's (/var/lib/timeless-acct). Without a store, now is
+    /// all there is to see
+    #[arg(long, env = "TIMELESS_ACCT_DATA", value_name = "DIR")]
+    pub data_dir: Option<PathBuf>,
+
+    /// The view to start in
+    #[arg(long, value_enum, default_value = "processes")]
+    pub view: WatchView,
+
+    /// Seconds between readings of now
+    #[arg(long, default_value_t = 2, value_name = "SECONDS")]
+    pub refresh: u64,
+
+    /// How many rows a reading has, of those there are
+    #[arg(long, default_value_t = 50, value_name = "COUNT")]
+    pub rows: usize,
+
+    /// Only this host, of a store that holds more than one
+    #[arg(long)]
+    pub host: Option<String>,
 }
 
 #[cfg(feature = "embedded")]

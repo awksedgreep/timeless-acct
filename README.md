@@ -152,6 +152,7 @@ processes that end between two samples, and other users' I/O;
   Timeless planes and a canvas.
 - [Watching a store](docs/watching.md): every key of the viewer, and
   finding a process that ended among thousands.
+- [Feeding another program](docs/feed.md): what the viewer shows, as JSON.
 - [Reading a store](docs/reading.md): `top`, `exits`, and `trees`, and SQL.
 - [What is recorded](docs/recorded.md): every series, record, and span.
 - [What it costs](docs/cost.md): CPU, memory, and disk, measured.

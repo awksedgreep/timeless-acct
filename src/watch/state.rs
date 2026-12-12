@@ -139,6 +139,15 @@ impl State {
         WINDOWS[self.window]
     }
 
+    /// Show the shortest stretch there is of at least so many seconds, or
+    /// the longest.
+    pub fn set_window(&mut self, seconds: f64) {
+        self.window = WINDOWS
+            .iter()
+            .position(|window| *window >= seconds)
+            .unwrap_or(WINDOWS.len() - 1);
+    }
+
     /// Go to the moment of a row, an exit's end or a job's start: the
     /// first sample at or after it, so that the row is among what ended,
     /// or began, up to then, and is the row selected there. `range` is
@@ -193,7 +202,7 @@ impl State {
     /// moment that many seconds ago: the collector flushes once a minute,
     /// and the last minute is not in the store yet. Going forward past the
     /// last moment stored is going back to now.
-    fn shift(&mut self, seconds: f64, range: Option<(f64, f64)>) -> Changed {
+    pub fn shift(&mut self, seconds: f64, range: Option<(f64, f64)>) -> Changed {
         let Some((first, last)) = range else {
             return Changed::Nothing;
         };
@@ -222,7 +231,7 @@ impl State {
     }
 
     /// Go to a moment that was typed. `now` is epoch seconds.
-    fn go(&mut self, text: &str, now: f64, range: Option<(f64, f64)>) -> Changed {
+    pub fn go(&mut self, text: &str, now: f64, range: Option<(f64, f64)>) -> Changed {
         let to = match crate::clock::parse(text, now) {
             Ok(to) => to,
             Err(error) => {

@@ -1,5 +1,13 @@
 # Changes
 
+## Unreleased
+
+### Added
+
+- `feed`: what `watch` shows, as a line of JSON for each reading, for a
+  program that draws it. What to look at is asked for on its standard
+  input. See [docs/feed.md](docs/feed.md).
+
 ## 0.3.0
 
 ### Upgrading
