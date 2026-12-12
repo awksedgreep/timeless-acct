@@ -105,10 +105,10 @@ mod tests {
         // Emptied, it has the room it had: less what the places of the
         // removed take until the map is next rebuilt.
         let grown = map.capacity();
-        assert!(grown > 50_000, "{grown}");
+        assert!(grown > 4 * ROOM_KEPT, "{grown}");
 
         settle(&mut map);
-        assert!(map.capacity() < grown / 8, "{}", map.capacity());
+        assert!(map.capacity() <= 2 * ROOM_KEPT, "{}", map.capacity());
         assert!(map.capacity() >= ROOM_KEPT);
         assert_eq!(map.len(), 300);
         assert!((0..300).all(|n| map.contains_key(&n)));
