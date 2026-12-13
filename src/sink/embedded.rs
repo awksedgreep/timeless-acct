@@ -10,6 +10,7 @@ use std::fs::{self, File, OpenOptions};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::{Path, PathBuf};
+use std::time::Instant;
 
 use anyhow::{anyhow, bail, Context, Result};
 use rusqlite::{params, Connection, OptionalExtension};
@@ -236,6 +237,8 @@ pub struct EmbeddedSink {
     /// Bytes of the samples' bodies encoded so far. Records and spans are
     /// stored as rows, and not encoded.
     encoded_samples: u64,
+    /// How long each step of the last maintenance pass took.
+    steps: Vec<(&'static str, f64)>,
     _leases: [File; 3],
 }
 
@@ -407,6 +410,7 @@ impl EmbeddedSink {
             limit: options.limit,
             samples_floor: SAMPLES_KEPT,
             encoded_samples: 0,
+            steps: Vec::new(),
             _leases: leases,
         })
     }
@@ -859,27 +863,45 @@ impl Sink for EmbeddedSink {
         // before it frees, and is what fails first on a full disk, where
         // giving up the oldest is what makes room.
         let mut failed = Failures::default();
+        let mut steps = Vec::new();
+        let mut timed = |step: &'static str, started: Instant| {
+            steps.push((step, started.elapsed().as_secs_f64()));
+            Instant::now()
+        };
+        let mut at = Instant::now();
         // Vacuuming and cutting back the log are not done in a
         // transaction, and compaction is better not held open by one.
         failed.note(self.settle());
+        at = timed("settle", at);
         failed.note(Self::command(&self.metrics, METRICS_TABLE, "compact"));
+        at = timed("compact_metrics", at);
         failed.note(Self::command(
             &self.logs,
             LOGS_TABLE,
             &format!("optimize:{OPTIMIZE_BUDGET}"),
         ));
+        at = timed("optimize_logs", at);
         failed.note(Self::command(
             &self.traces,
             TRACES_TABLE,
             &format!("optimize:{OPTIMIZE_BUDGET}"),
         ));
+        at = timed("optimize_traces", at);
         failed.note(self.give_back());
+        at = timed("give_back", at);
         match self.fit() {
             Ok((pruned, fits)) => self.say_pruned(&pruned, fits),
             Err(error) => failed.note::<()>(Err(error)),
         }
+        at = timed("fit", at);
         release_freed_memory();
+        timed("release", at);
+        self.steps = steps;
         failed.into_result()
+    }
+
+    fn maintenance_steps(&self) -> &[(&'static str, f64)] {
+        &self.steps
     }
 
     fn footprint(&self) -> Option<Footprint> {
@@ -1421,6 +1443,33 @@ mod tests {
         write_samples(&mut sink, &tick_of(1_753_000_060, 5));
         sink.flush().unwrap();
         assert!(!sink.metrics.is_autocommit() || !sink.gathering);
+    }
+
+    #[test]
+    fn a_maintenance_pass_says_what_each_step_took() {
+        let fixture = Fixture::new("embedded_steps");
+        let mut sink = EmbeddedSink::open(&options(&fixture)).unwrap();
+        assert!(sink.maintenance_steps().is_empty());
+        write_samples(&mut sink, &tick_of(1_753_000_000, 5));
+        sink.maintain().unwrap();
+        let steps: Vec<&str> = sink
+            .maintenance_steps()
+            .iter()
+            .map(|(step, _)| *step)
+            .collect();
+        assert_eq!(
+            steps,
+            [
+                "settle",
+                "compact_metrics",
+                "optimize_logs",
+                "optimize_traces",
+                "give_back",
+                "fit",
+                "release"
+            ]
+        );
+        assert!(sink.maintenance_steps().iter().all(|(_, s)| *s >= 0.0));
     }
 
     #[test]

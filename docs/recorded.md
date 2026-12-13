@@ -143,7 +143,10 @@ of their own, by command name (`comm`) and by user (`user`).
 `acct_written_bytes_total{plane="metrics"|"logs"|"traces"}`; with traces,
 `acct_trace_max_age_seconds`, its `--trace-max-age`, which `watch` takes
 to draw the running jobs as the store keeps them; and with a store of its
-own, `acct_store_bytes` and `acct_store_limit_bytes`.
+own, `acct_store_bytes`, `acct_store_limit_bytes`, and
+`acct_maintenance_seconds{step=…}`, how long each step of the last
+hourly maintenance pass took (a pass of ten seconds or more is also said
+in the journal, step by step).
 
 `rate(acct_written_bytes_total[1h])` against `rate(acct_store_bytes[1h])`
 is what the same data costs on the wire against what it costs kept.

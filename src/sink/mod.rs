@@ -60,6 +60,12 @@ pub trait Sink {
     fn encoded(&self) -> [Option<u64>; 3] {
         [None; 3]
     }
+
+    /// How long each step of the last maintenance pass took, in seconds,
+    /// in the order they were taken; empty for a sink that has none.
+    fn maintenance_steps(&self) -> &[(&'static str, f64)] {
+        &[]
+    }
 }
 
 /// What a store takes on disk, in bytes, and what it is allowed.

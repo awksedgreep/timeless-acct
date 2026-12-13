@@ -185,6 +185,8 @@ pub struct Engine {
     /// own. `rate(acct_written_bytes_total[1h])` against
     /// `rate(acct_store_bytes[1h])` is the compression over any window.
     written: [u64; 3],
+    /// How long each step of the last maintenance pass took.
+    maintained: Vec<(&'static str, f64)>,
 }
 
 /// The next multiple of `interval` strictly after `after`, in epoch
@@ -207,6 +209,7 @@ impl Engine {
             exits_seen: 0,
             write_failures: 0,
             written: [0; 3],
+            maintained: Vec::new(),
         }
     }
 
@@ -227,7 +230,7 @@ impl Engine {
         // collector that is restarted more often than that would
         // otherwise never come to it.
         if every_maintain.is_some() {
-            self.report("maintenance", |sink| sink.maintain());
+            self.maintain();
         }
 
         // A first reading now, so that the first tick has something to take
@@ -285,7 +288,7 @@ impl Engine {
                 flush_due = now + every_flush;
             }
             if maintain {
-                self.report("maintenance", |sink| sink.maintain());
+                self.maintain();
                 maintain_due = every_maintain.map(|i| now + i);
             }
         }
@@ -443,6 +446,13 @@ impl Engine {
                     Some(total) => *written = total,
                     None => *written += encode() as u64,
                 }
+            }
+            for (step, seconds) in &self.maintained {
+                batch.push(
+                    "acct_maintenance_seconds",
+                    &labels(vec![("step", (*step).into())]),
+                    *seconds,
+                );
             }
             for (plane, total) in ["metrics", "logs", "traces"].into_iter().zip(self.written) {
                 batch.push(
@@ -870,7 +880,31 @@ impl Engine {
             eprintln!("timeless-acct: {what} failed: {error:#}");
         }
     }
+
+    /// Maintenance, and what each of its steps took: said when the pass
+    /// was long enough to be noticed, and kept for the next batch.
+    fn maintain(&mut self) {
+        self.report("maintenance", |sink| sink.maintain());
+        let steps = self.parts.sink.maintenance_steps();
+        let total: f64 = steps.iter().map(|(_, seconds)| seconds).sum();
+        if total >= SLOW_MAINTENANCE {
+            let each: Vec<String> = steps
+                .iter()
+                .filter(|(_, seconds)| *seconds >= 0.05)
+                .map(|(step, seconds)| format!("{step} {seconds:.1}s"))
+                .collect();
+            eprintln!(
+                "timeless-acct: maintenance took {total:.1}s: {}",
+                each.join(", ")
+            );
+        }
+        self.maintained = steps.to_vec();
+    }
 }
+
+/// A maintenance pass at least this long, in seconds, is said, step by
+/// step.
+const SLOW_MAINTENANCE: f64 = 10.0;
 
 /// Sleep until the wall clock reads `due`, waking to look at `stop`.
 /// Returns false if stopped.
