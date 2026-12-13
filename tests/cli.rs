@@ -191,8 +191,17 @@ fn once_prints_what_would_be_stored() {
 
 /// A feed, asked each line in turn, and what it said: every line of it,
 /// up to when its input was closed and it ended.
+///
+/// Lines that are waiting are answered together, as one reading: each is
+/// asked only once the one before it has been answered (a reading with its
+/// `seq`, or for a line without one, whatever comes next), and then a
+/// refresh is let go by, so that what is said at every refresh is seen.
+/// How long a reading takes is the host's: a debug build on a host of
+/// thousands of processes takes more than a second.
 fn feed(data_dir: &Path, asked: &[&str]) -> Vec<serde_json::Value> {
-    use std::io::Write;
+    use std::io::{BufRead, BufReader, Write};
+    use std::sync::mpsc;
+    const ANSWER: Duration = Duration::from_secs(30);
     let mut child = Command::new(BIN)
         .args(["feed", "--refresh", "1", "--data-dir"])
         .arg(data_dir)
@@ -202,19 +211,43 @@ fn feed(data_dir: &Path, asked: &[&str]) -> Vec<serde_json::Value> {
         .spawn()
         .unwrap();
     let mut input = child.stdin.take().unwrap();
-    std::thread::sleep(Duration::from_millis(1500));
+    let (lines, said_line) = mpsc::channel::<serde_json::Value>();
+    let stdout = child.stdout.take().unwrap();
+    let reader = std::thread::spawn(move || {
+        for line in BufReader::new(stdout).lines() {
+            let line = serde_json::from_str(&line.unwrap()).unwrap();
+            if lines.send(line).is_err() {
+                break;
+            }
+        }
+    });
+    let mut said = Vec::new();
+    // The first reading, before anything is asked.
+    said.push(said_line.recv_timeout(ANSWER).expect("no first reading"));
     for line in asked {
         writeln!(input, "{line}").unwrap();
+        let seq = serde_json::from_str::<serde_json::Value>(line).unwrap()["seq"].as_u64();
+        loop {
+            let next = said_line
+                .recv_timeout(ANSWER)
+                .unwrap_or_else(|_| panic!("no answer to {line}; said {said:?}"));
+            let answered = match seq {
+                Some(seq) => next["type"] == "reading" && next["seq"] == seq,
+                None => true,
+            };
+            said.push(next);
+            if answered {
+                break;
+            }
+        }
         std::thread::sleep(Duration::from_millis(1400));
     }
     drop(input);
-    let output = child.wait_with_output().unwrap();
-    assert!(output.status.success());
-    text(&output)
-        .0
-        .lines()
-        .map(|line| serde_json::from_str(line).unwrap())
-        .collect()
+    let status = child.wait().unwrap();
+    reader.join().unwrap();
+    said.extend(said_line.try_iter());
+    assert!(status.success());
+    said
 }
 
 #[test]
