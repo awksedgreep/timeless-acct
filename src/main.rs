@@ -185,16 +185,17 @@ fn listen<T>(what: &str, without: &str, started: std::io::Result<T>) -> Option<T
 fn open_sink(args: &RunArgs) -> Result<Box<dyn Sink>> {
     Ok(match args.sink {
         #[cfg(feature = "embedded")]
-        SinkKind::Embedded => Box::new(sink::embedded::EmbeddedSink::open(
-            &sink::embedded::EmbeddedOptions {
+        SinkKind::Embedded => Box::new(
+            sink::embedded::EmbeddedSink::open(&sink::embedded::EmbeddedOptions {
                 dir: place::to_write(args.data_dir.clone()),
                 retention: args.retention.clone(),
                 rollups: args.rollups.clone(),
                 log_retention: args.log_retention.clone(),
                 trace_retention: args.trace_retention.clone(),
                 limit: cli::parse_size(&args.store_limit).context("--store-limit")?,
-            },
-        )?),
+            })?
+            .in_background(),
+        ),
         #[cfg(feature = "http")]
         SinkKind::Http => Box::new(sink::http::HttpSink::new(sink::http::HttpOptions {
             metrics_url: args.metrics_url.clone(),

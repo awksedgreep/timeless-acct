@@ -187,6 +187,8 @@ pub struct Engine {
     written: [u64; 3],
     /// How long each step of the last maintenance pass took.
     maintained: Vec<(&'static str, f64)>,
+    /// Whether a maintenance pass has been started and not yet ended.
+    maintaining: bool,
 }
 
 /// The next multiple of `interval` strictly after `after`, in epoch
@@ -210,6 +212,7 @@ impl Engine {
             write_failures: 0,
             written: [0; 3],
             maintained: Vec::new(),
+            maintaining: false,
         }
     }
 
@@ -291,6 +294,7 @@ impl Engine {
                 self.maintain();
                 maintain_due = every_maintain.map(|i| now + i);
             }
+            self.maintenance_over();
         }
 
         // What ended since the last sweep is accounted before closing.
@@ -881,10 +885,29 @@ impl Engine {
         }
     }
 
-    /// Maintenance, and what each of its steps took: said when the pass
-    /// was long enough to be noticed, and kept for the next batch.
+    /// Start a maintenance pass. A sink that maintains in the background
+    /// is asked after each tick whether it has ended.
     fn maintain(&mut self) {
+        if self.maintaining {
+            return;
+        }
         self.report("maintenance", |sink| sink.maintain());
+        self.maintaining = true;
+        self.maintenance_over();
+    }
+
+    /// Once the pass has ended: what each of its steps took, said when the
+    /// pass was long enough to be noticed, and kept for the next batch.
+    fn maintenance_over(&mut self) {
+        if !self.maintaining {
+            return;
+        }
+        match self.parts.sink.maintenance_running() {
+            Ok(true) => return,
+            Ok(false) => {}
+            Err(error) => eprintln!("timeless-acct: maintenance failed: {error:#}"),
+        }
+        self.maintaining = false;
         let steps = self.parts.sink.maintenance_steps();
         let total: f64 = steps.iter().map(|(_, seconds)| seconds).sum();
         if total >= SLOW_MAINTENANCE {

@@ -61,6 +61,13 @@ pub trait Sink {
         [None; 3]
     }
 
+    /// Whether the pass `maintain` started is still going, for a sink that
+    /// maintains in the background. A pass that has ended says here how
+    /// it went, once.
+    fn maintenance_running(&mut self) -> Result<bool> {
+        Ok(false)
+    }
+
     /// How long each step of the last maintenance pass took, in seconds,
     /// in the order they were taken; empty for a sink that has none.
     fn maintenance_steps(&self) -> &[(&'static str, f64)] {

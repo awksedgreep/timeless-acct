@@ -20,6 +20,8 @@ use crate::encode::{event_metadata, prometheus_text, resource, scope};
 use super::{Footprint, Sink, Tick};
 use crate::accounting::{human_bytes, human_duration};
 use crate::clock;
+use crate::model::{Event, Span};
+use std::ops::DerefMut;
 
 pub const METRICS_DB: &str = "metrics.db";
 pub const LOGS_DB: &str = "logs.db";
@@ -214,7 +216,10 @@ pub(crate) fn release_freed_memory() {
     }
 }
 
-pub struct EmbeddedSink {
+/// The store's three databases, and what writing and maintaining them
+/// needs. A maintenance pass in the background takes it to a thread of
+/// its own, and gives it back when it is done.
+pub struct Store {
     metrics: Connection,
     logs: Connection,
     traces: Connection,
@@ -234,12 +239,71 @@ pub struct EmbeddedSink {
     /// Seconds of samples kept while anything else can give way: what
     /// rewinding reads.
     samples_floor: i64,
+}
+
+/// What a maintenance pass gives back: the store, how it went, and what
+/// each of its steps took.
+type Pass = (Store, Result<()>, Vec<(&'static str, f64)>);
+
+pub struct EmbeddedSink {
+    /// Absent while a maintenance pass in the background has it.
+    store: Option<Store>,
+    /// Whether maintenance is done on a thread of its own, while ticks
+    /// go on being taken; else in the caller's.
+    background: bool,
+    running: Option<std::thread::JoinHandle<Pass>>,
+    /// How the last pass in the background went, until it is asked.
+    ended: Option<Result<()>>,
+    /// What was written while the store was away, to be stored when it
+    /// is back.
+    held: Held,
+    /// What the store took when it was lent.
+    lent_footprint: Option<Footprint>,
+    dir: PathBuf,
     /// Bytes of the samples' bodies encoded so far. Records and spans are
     /// stored as rows, and not encoded.
     encoded_samples: u64,
     /// How long each step of the last maintenance pass took.
     steps: Vec<(&'static str, f64)>,
+    /// What a pass in the background waits on before it starts, in a
+    /// test that writes while the store is away.
+    #[cfg(test)]
+    gate: Option<std::sync::mpsc::Receiver<()>>,
     _leases: [File; 3],
+}
+
+/// Ticks written while a maintenance pass has the store: a minute's worth
+/// is a few hundred kilobytes of samples, and the records of what ended.
+#[derive(Default)]
+struct Held {
+    host: String,
+    bodies: Vec<String>,
+    events: Vec<Event>,
+    spans: Vec<Span>,
+}
+
+impl Held {
+    fn is_empty(&self) -> bool {
+        self.bodies.is_empty() && self.events.is_empty() && self.spans.is_empty()
+    }
+}
+
+impl std::ops::Deref for EmbeddedSink {
+    type Target = Store;
+
+    fn deref(&self) -> &Store {
+        self.store
+            .as_ref()
+            .expect("the store is with a maintenance pass")
+    }
+}
+
+impl std::ops::DerefMut for EmbeddedSink {
+    fn deref_mut(&mut self) -> &mut Store {
+        self.store
+            .as_mut()
+            .expect("the store is with a maintenance pass")
+    }
 }
 
 /// What is in the store, in the order it is given up when the store is
@@ -396,25 +460,44 @@ impl EmbeddedSink {
         // table need not take a step of its own at every commit, and the
         // logs and traces need not compact a second time, inline, in the
         // write of a flush.
-        Self::command(&metrics, METRICS_TABLE, "flush_interval:off")?;
-        Self::command(&logs, LOGS_TABLE, "auto_optimize:off")?;
-        Self::command(&traces, TRACES_TABLE, "auto_optimize:off")?;
+        Store::command(&metrics, METRICS_TABLE, "flush_interval:off")?;
+        Store::command(&logs, LOGS_TABLE, "auto_optimize:off")?;
+        Store::command(&traces, TRACES_TABLE, "auto_optimize:off")?;
 
         Ok(Self {
-            metrics,
-            logs,
-            traces,
-            gathering: false,
-            wal_held: std::cell::Cell::new([false; 3]),
+            store: Some(Store {
+                metrics,
+                logs,
+                traces,
+                gathering: false,
+                wal_held: std::cell::Cell::new([false; 3]),
+                dir: options.dir.clone(),
+                limit: options.limit,
+                samples_floor: SAMPLES_KEPT,
+            }),
+            background: false,
+            running: None,
+            ended: None,
+            held: Held::default(),
+            lent_footprint: None,
             dir: options.dir.clone(),
-            limit: options.limit,
-            samples_floor: SAMPLES_KEPT,
             encoded_samples: 0,
             steps: Vec::new(),
+            #[cfg(test)]
+            gate: None,
             _leases: leases,
         })
     }
 
+    /// Maintain the store on a thread of its own, holding what is written
+    /// meanwhile, so that no tick waits on a pass.
+    pub fn in_background(mut self) -> Self {
+        self.background = true;
+        self
+    }
+}
+
+impl Store {
     fn connection(&self, kind: Kind) -> (&Connection, &str, &str) {
         match kind {
             Kind::Samples | Kind::Rollups(_) => (&self.metrics, METRICS_TABLE, METRICS_DB),
@@ -754,18 +837,17 @@ impl EmbeddedSink {
     }
 }
 
-impl Sink for EmbeddedSink {
-    fn encoded(&self) -> [Option<u64>; 3] {
-        [Some(self.encoded_samples), None, None]
-    }
-
-    fn write(&mut self, host: &str, tick: &Tick) -> Result<()> {
-        let Tick {
-            metrics,
-            events,
-            spans,
-        } = *tick;
-        if !metrics.samples.is_empty() {
+impl Store {
+    /// Store ticks: their samples' bodies, gathered until the next flush,
+    /// and their records and spans.
+    fn write(
+        &mut self,
+        host: &str,
+        bodies: &[String],
+        events: &[Event],
+        spans: &[Span],
+    ) -> Result<()> {
+        if !bodies.is_empty() {
             // A transaction SQLite rolled back itself is no longer there
             // to gather in.
             if !self.gathering || self.metrics.is_autocommit() {
@@ -774,16 +856,16 @@ impl Sink for EmbeddedSink {
                     .context("begin gathering samples")?;
                 self.gathering = true;
             }
-            // Bound as a BLOB: the engine reads TEXT in this column as a
-            // command and a BLOB as a body to ingest.
-            let body = prometheus_text(host, metrics);
-            self.encoded_samples += body.len() as u64;
-            self.metrics
-                .execute(
-                    &format!("INSERT INTO {METRICS_TABLE}({METRICS_TABLE}) VALUES (?1)"),
-                    params![body.as_bytes()],
-                )
-                .context("store samples")?;
+            for body in bodies {
+                // Bound as a BLOB: the engine reads TEXT in this column as
+                // a command and a BLOB as a body to ingest.
+                self.metrics
+                    .execute(
+                        &format!("INSERT INTO {METRICS_TABLE}({METRICS_TABLE}) VALUES (?1)"),
+                        params![body.as_bytes()],
+                    )
+                    .context("store samples")?;
+            }
         }
         if !events.is_empty() {
             let transaction = self.logs.transaction()?;
@@ -857,7 +939,8 @@ impl Sink for EmbeddedSink {
         Ok(())
     }
 
-    fn maintain(&mut self) -> Result<()> {
+    /// One maintenance pass, and what each of its steps took.
+    fn pass(&mut self) -> (Result<()>, Vec<(&'static str, f64)>) {
         // Each step is taken whatever became of the ones before it, and
         // fitting the store to its limit last of all: compaction writes
         // before it frees, and is what fails first on a full disk, where
@@ -896,8 +979,138 @@ impl Sink for EmbeddedSink {
         at = timed("fit", at);
         release_freed_memory();
         timed("release", at);
-        self.steps = steps;
+        (failed.into_result(), steps)
+    }
+}
+
+impl EmbeddedSink {
+    /// Whether a maintenance pass has the store. One that has ended gives
+    /// it back here.
+    fn lent(&mut self) -> bool {
+        match &self.running {
+            None => return false,
+            Some(pass) if !pass.is_finished() => return true,
+            Some(_) => {}
+        }
+        let pass = self.running.take().expect("a pass is running");
+        self.take_back(pass);
+        false
+    }
+
+    /// Wait for a pass that has the store to end.
+    fn wait(&mut self) {
+        if let Some(pass) = self.running.take() {
+            self.take_back(pass);
+        }
+    }
+
+    fn take_back(&mut self, pass: std::thread::JoinHandle<Pass>) {
+        match pass.join() {
+            Ok((store, result, steps)) => {
+                self.store = Some(store);
+                self.ended = Some(result);
+                self.steps = steps;
+            }
+            // The store went with it, and nothing can be written again.
+            Err(panic) => std::panic::resume_unwind(panic),
+        }
+    }
+
+    /// Store what was written while the store was away.
+    fn store_held(&mut self) -> Result<()> {
+        if self.held.is_empty() {
+            return Ok(());
+        }
+        let held = std::mem::take(&mut self.held);
+        let store = self.store.as_mut().expect("the store is back");
+        store.write(&held.host, &held.bodies, &held.events, &held.spans)
+    }
+}
+
+impl Sink for EmbeddedSink {
+    fn encoded(&self) -> [Option<u64>; 3] {
+        [Some(self.encoded_samples), None, None]
+    }
+
+    fn write(&mut self, host: &str, tick: &Tick) -> Result<()> {
+        let Tick {
+            metrics,
+            events,
+            spans,
+        } = *tick;
+        let body = (!metrics.samples.is_empty()).then(|| prometheus_text(host, metrics));
+        if let Some(body) = &body {
+            self.encoded_samples += body.len() as u64;
+        }
+        if self.lent() {
+            self.held.host = host.to_string();
+            self.held.bodies.extend(body);
+            self.held.events.extend_from_slice(events);
+            self.held.spans.extend_from_slice(spans);
+            return Ok(());
+        }
+        let mut failed = Failures::default();
+        failed.note(self.store_held());
+        let store = self.store.as_mut().expect("the store is back");
+        failed.note(store.write(host, body.as_slice(), events, spans));
         failed.into_result()
+    }
+
+    fn flush(&mut self) -> Result<()> {
+        // What the store is written as, it is written at the first flush
+        // after a pass gives it back.
+        if self.lent() {
+            return Ok(());
+        }
+        let mut failed = Failures::default();
+        failed.note(self.store_held());
+        failed.note(self.deref_mut().flush());
+        failed.into_result()
+    }
+
+    fn maintain(&mut self) -> Result<()> {
+        if self.lent() {
+            return Ok(());
+        }
+        // What was held is stored before the store is lent again.
+        self.store_held()?;
+        if !self.background {
+            let (result, steps) = self.deref_mut().pass();
+            self.steps = steps;
+            return result;
+        }
+        self.lent_footprint = self.footprint();
+        let mut store = self.store.take().expect("the store is here");
+        #[cfg(test)]
+        let gate = self.gate.take();
+        let pass = std::thread::Builder::new()
+            .name("maintenance".into())
+            .spawn(move || {
+                #[cfg(test)]
+                if let Some(gate) = gate {
+                    let _ = gate.recv();
+                }
+                let (result, steps) = store.pass();
+                (store, result, steps)
+            });
+        match pass {
+            Ok(pass) => {
+                self.running = Some(pass);
+                Ok(())
+            }
+            Err(error) => {
+                // The closure, and the store with it, is lost if the
+                // thread cannot be made: nothing in std gives it back.
+                Err(error).context("start a maintenance pass")
+            }
+        }
+    }
+
+    fn maintenance_running(&mut self) -> Result<bool> {
+        if self.lent() {
+            return Ok(true);
+        }
+        self.ended.take().unwrap_or(Ok(())).map(|()| false)
     }
 
     fn maintenance_steps(&self) -> &[(&'static str, f64)] {
@@ -905,20 +1118,25 @@ impl Sink for EmbeddedSink {
     }
 
     fn footprint(&self) -> Option<Footprint> {
+        let Some(store) = &self.store else {
+            return self.lent_footprint;
+        };
         Some(Footprint {
-            bytes: self.bytes().ok()?,
-            limit: self.limit,
+            bytes: store.bytes().ok()?,
+            limit: store.limit,
         })
     }
 
     fn close(&mut self) -> Result<()> {
+        self.wait();
+        let ended = self.ended.take().unwrap_or(Ok(()));
         self.flush()?;
         for connection in [&self.metrics, &self.logs, &self.traces] {
             // Leave one file per database behind, with nothing in a WAL
             // that a copy of the directory could miss.
             connection.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")?;
         }
-        Ok(())
+        ended
     }
 
     fn describe(&self) -> String {
@@ -1651,5 +1869,87 @@ mod tests {
         );
         assert!(table_argument("retention", "30d'); DROP TABLE logs; --").is_err());
         assert!(table_argument("retention", "").is_err());
+    }
+
+    #[test]
+    fn what_is_written_while_a_pass_has_the_store_is_stored_when_it_is_back() {
+        let fixture = Fixture::new("embedded_background");
+        let options = options(&fixture);
+        let mut sink = EmbeddedSink::open(&options).unwrap().in_background();
+        let (open_gate, gate) = std::sync::mpsc::channel();
+        sink.gate = Some(gate);
+        let at = 1_753_000_000;
+        let tick = |sink: &mut EmbeddedSink, n: i64| {
+            sink.write(
+                "host-a",
+                &Tick {
+                    metrics: &tick_of(at + 10 * n, 30),
+                    events: &[event((at + 10 * n) * 1_000_000, "0", Level::Info)],
+                    spans: &[span(n as u8 + 1, None, "make", true)],
+                },
+            )
+            .unwrap();
+        };
+        tick(&mut sink, 0);
+        sink.flush().unwrap();
+
+        sink.maintain().unwrap();
+        // The pass has the store, and waits: ticks go on being taken, and
+        // a flush has nothing it can write yet.
+        for n in 1..=6 {
+            tick(&mut sink, n);
+        }
+        sink.flush().unwrap();
+        assert!(sink.store.is_none());
+        assert_eq!(sink.held.bodies.len(), 6);
+        assert!(sink.maintenance_running().unwrap());
+        assert!(sink.footprint().is_some(), "said from before the pass");
+        // Asked again while it runs, a pass is not started twice.
+        sink.maintain().unwrap();
+
+        open_gate.send(()).unwrap();
+        let started = Instant::now();
+        while sink.maintenance_running().unwrap() {
+            assert!(started.elapsed().as_secs() < 30, "the pass ends");
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(sink
+            .maintenance_steps()
+            .iter()
+            .any(|(step, _)| *step == "compact_metrics"));
+        tick(&mut sink, 7);
+        sink.flush().unwrap();
+        assert!(sink.held.is_empty());
+
+        let count = |connection: &Connection, table: &str| -> i64 {
+            connection
+                .query_row(&format!("SELECT count(*) FROM {table}"), [], |row| {
+                    row.get(0)
+                })
+                .unwrap()
+        };
+        assert_eq!(count(&sink.metrics, METRICS_TABLE), 8 * 30);
+        assert_eq!(count(&sink.logs, LOGS_TABLE), 8);
+        assert_eq!(count(&sink.traces, TRACES_TABLE), 8);
+        sink.close().unwrap();
+    }
+
+    #[test]
+    fn a_pass_still_running_at_close_is_waited_for_and_nothing_is_lost() {
+        let fixture = Fixture::new("embedded_background_close");
+        let options = options(&fixture);
+        {
+            let mut sink = EmbeddedSink::open(&options).unwrap().in_background();
+            write_samples(&mut sink, &tick_of(1_753_000_000, 30));
+            sink.maintain().unwrap();
+            write_samples(&mut sink, &tick_of(1_753_000_010, 30));
+            sink.close().unwrap();
+        }
+        let sink = EmbeddedSink::open(&options).unwrap();
+        let stored: i64 = sink
+            .metrics
+            .query_row("SELECT count(*) FROM metric_samples", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(stored, 60);
     }
 }
